@@ -62,12 +62,15 @@ interface BatchWorkspaceProps {
   lutLibrary: Lut3DMetadata[];
   engine: "webgpu" | "wasm";
   running: boolean;
+  busy?: boolean;
   zipping: boolean;
   progressPct: number | null;
   etaLabel: string | null;
   onAddFiles: (files: FileList | File[]) => void;
   onRemoveItem: (id: string) => void;
   onRetryItem: (id: string) => void;
+  onRetryFailed: () => void;
+  onOpenInStudio: (id: string) => void;
   onPreviewItem: (id: string) => Promise<boolean>;
   onClearQueue: () => void;
   onRecipeChange: (recipe: BatchRecipe) => void;
@@ -151,12 +154,15 @@ export function BatchWorkspace({
   lutLibrary,
   engine,
   running,
+  busy = false,
   zipping,
   progressPct,
   etaLabel,
   onAddFiles,
   onRemoveItem,
   onRetryItem,
+  onRetryFailed,
+  onOpenInStudio,
   onPreviewItem,
   onClearQueue,
   onRecipeChange,
@@ -383,6 +389,7 @@ export function BatchWorkspace({
   ).length;
   const runCount = pendingCount > 0 ? pendingCount : items.length;
   const allReadyForZip = items.length > 0 && completedCount === items.length && outdatedCount === 0 && !running;
+  const actionsDisabled = running || busy;
 
   const builtInPresets = presets.filter(p => p.builtIn);
   const userPresets = presets.filter(p => !p.builtIn);
@@ -526,37 +533,49 @@ export function BatchWorkspace({
           <span>
             BATCH QUEUE · {items.length} {items.length === 1 ? "ITEM" : "ITEMS"}
           </span>
-          {confirmingClear ? (
-            <div className="batch-confirm-group">
+          <div className="batch-head-actions">
+            {failedCount > 0 && (
               <button
                 type="button"
-                className="batch-confirm-btn"
-                onClick={() => {
-                  setConfirmingClear(false);
-                  onClearQueue();
-                }}
-                disabled={running}
+                className="subtle batch-retry-failed-btn"
+                onClick={onRetryFailed}
+                disabled={actionsDisabled}
               >
-                Confirm clear
+                Retry failed ({failedCount})
               </button>
+            )}
+            {confirmingClear ? (
+              <div className="batch-confirm-group">
+                <button
+                  type="button"
+                  className="batch-confirm-btn"
+                  onClick={() => {
+                    setConfirmingClear(false);
+                    onClearQueue();
+                  }}
+                  disabled={running}
+                >
+                  Confirm clear
+                </button>
+                <button
+                  type="button"
+                  className="batch-text-btn"
+                  onClick={() => setConfirmingClear(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
               <button
                 type="button"
                 className="batch-text-btn"
-                onClick={() => setConfirmingClear(false)}
+                onClick={() => setConfirmingClear(true)}
+                disabled={running || items.length === 0}
               >
-                Cancel
+                Clear queue
               </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="batch-text-btn"
-              onClick={() => setConfirmingClear(true)}
-              disabled={running || items.length === 0}
-            >
-              Clear queue
-            </button>
-          )}
+            )}
+          </div>
         </div>
 
         {outdatedCount > 0 && (
@@ -722,10 +741,23 @@ export function BatchWorkspace({
                         type="button"
                         className="subtle batch-retry-btn"
                         onClick={() => onRetryItem(item.id)}
-                        disabled={running}
+                        disabled={actionsDisabled}
                         title={`Retry ${item.name}`}
                       >
                         Retry
+                      </button>
+                    )}
+
+                    {!isProcessing && (
+                      <button
+                        type="button"
+                        className="subtle batch-studio-btn"
+                        onClick={() => onOpenInStudio(item.id)}
+                        disabled={actionsDisabled}
+                        aria-label={`Open ${item.name} in Studio`}
+                        title={`Open ${item.name} in Studio`}
+                      >
+                        Open in Studio
                       </button>
                     )}
 
@@ -839,6 +871,18 @@ export function BatchWorkspace({
                   onClick={() => void handleDownloadComparison(previewItem)}
                 >
                   {exportingComparison ? "Exporting…" : "Download comparison"}
+                </button>
+                <button
+                  type="button"
+                  className="subtle batch-preview-action"
+                  onClick={() => {
+                    const targetId = previewItem.id;
+                    setPreviewItemId(null);
+                    onOpenInStudio(targetId);
+                  }}
+                  disabled={actionsDisabled}
+                >
+                  Open in Studio
                 </button>
                 <button
                   type="button"
