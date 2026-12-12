@@ -10,8 +10,8 @@ const PUBLIC_DIR = path.resolve(process.cwd(), "public");
 const VALID_WORKSPACES = new Set(["restore", "edit", "expand", "enhance", "cutout", "batch"]);
 
 describe("SAMPLE_IMAGES manifest and bundled assets", () => {
-  it("registers five sample images using relative ./samples/ WebP paths with valid workspaces", () => {
-    expect(SAMPLE_IMAGES).toHaveLength(5);
+  it("registers four sample images using relative ./samples/ WebP paths with valid workspaces", () => {
+    expect(SAMPLE_IMAGES).toHaveLength(4);
     const ids = new Set<string>();
     const workspaces = new Set<string>();
     for (const sample of SAMPLE_IMAGES) {

@@ -1,3 +1,9 @@
+import { computeInscribedRect } from "./perspective";
+import { sampleLut3DTetrahedral, type LutReference } from "./lut3d";
+import { getCachedLut3D } from "./lutStorage";
+
+export type { LutReference };
+
 export type ResizeMode = "fit" | "fill" | "stretch";
 export type ExpandBgMode = "edge" | "solid";
 
@@ -182,6 +188,10 @@ export function isDefaultHsl(hsl?: HslAdjustment | null): boolean {
   return true;
 }
 
+export function isDefaultLut(lut?: LutReference): boolean {
+  return !lut || !lut.id || lut.intensity <= 0;
+}
+
 export interface AdjustmentValues {
   shadows: number; // -100..100
   highlights: number; // -100..100
@@ -201,6 +211,7 @@ export interface AdjustmentValues {
   levels?: LevelsAdjustment;
   curves?: CurvesAdjustment;
   hsl?: HslAdjustment;
+  lut?: LutReference;
 }
 
 export const DEFAULT_ADJUSTMENTS: AdjustmentValues = {
@@ -221,6 +232,43 @@ export const DEFAULT_ADJUSTMENTS: AdjustmentValues = {
   pixelate: 1
 };
 
+export type NumericAdjustmentKey =
+  | "shadows"
+  | "highlights"
+  | "whites"
+  | "blacks"
+  | "vibrance"
+  | "brightness"
+  | "contrast"
+  | "saturation"
+  | "exposure"
+  | "temperature"
+  | "tint"
+  | "vignette"
+  | "blur"
+  | "pixelate";
+
+export const NUMERIC_ADJUSTMENT_KEYS: readonly NumericAdjustmentKey[] = [
+  "shadows",
+  "highlights",
+  "whites",
+  "blacks",
+  "vibrance",
+  "brightness",
+  "contrast",
+  "saturation",
+  "exposure",
+  "temperature",
+  "tint",
+  "vignette",
+  "blur",
+  "pixelate"
+] as const;
+
+export function getDefaultAdjustmentValue(key: NumericAdjustmentKey): number {
+  return DEFAULT_ADJUSTMENTS[key];
+}
+
 export function countModifiedAdjustments(a: AdjustmentValues): number {
   let count = 0;
   if (a.shadows !== 0) count += 1;
@@ -238,6 +286,7 @@ export function countModifiedAdjustments(a: AdjustmentValues): number {
   if (a.vignette !== 0) count += 1;
   if (a.blur !== 0) count += 1;
   if (a.pixelate !== 1) count += 1;
+  if (!isDefaultLut(a.lut)) count += 1;
   return count;
 }
 
@@ -260,7 +309,8 @@ export function isDefaultAdjustments(a: AdjustmentValues): boolean {
     a.pixelate === 1 &&
     isDefaultLevels(a.levels) &&
     isDefaultCurves(a.curves) &&
-    isDefaultHsl(a.hsl)
+    isDefaultHsl(a.hsl) &&
+    isDefaultLut(a.lut)
   );
 }
 
@@ -472,7 +522,15 @@ export function resizeCanvas(
   return out;
 }
 
-export function rotateCanvas(src: HTMLCanvasElement, angleDeg: number): HTMLCanvasElement {
+export interface RotateCanvasOptions {
+  autoCrop?: boolean;
+}
+
+export function rotateCanvas(
+  src: HTMLCanvasElement,
+  angleDeg: number,
+  options?: RotateCanvasOptions
+): HTMLCanvasElement {
   const rad = (angleDeg * Math.PI) / 180;
   const cos = Math.abs(Math.cos(rad));
   const sin = Math.abs(Math.sin(rad));
@@ -486,6 +544,10 @@ export function rotateCanvas(src: HTMLCanvasElement, angleDeg: number): HTMLCanv
   } else if (norm === 0 || norm === 180) {
     w = src.width;
     h = src.height;
+  } else if (options?.autoCrop) {
+    const inscribed = computeInscribedRect(src.width, src.height, angleDeg);
+    w = inscribed.w;
+    h = inscribed.h;
   } else {
     w = Math.max(1, Math.round(src.width * cos + src.height * sin));
     h = Math.max(1, Math.round(src.width * sin + src.height * cos));
@@ -860,8 +922,10 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
   w: number,
   h: number,
   adj: AdjustmentValues,
-  maskRgba?: Uint8ClampedArray
+  maskRgba?: Uint8ClampedArray,
+  unadjustedRgba?: Uint8ClampedArray
 ): T {
+  const origRgba = unadjustedRgba ?? srcRgba;
   const bright = (adj.brightness / 100) * 255;
   const expGain = Math.pow(2, adj.exposure / 50);
   const contrastFactor = adj.contrast === 0 ? 1 : (259 * (adj.contrast * 2.55 + 255)) / (255 * (259 - adj.contrast * 2.55));
@@ -891,6 +955,11 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
     populateHslDeltaLuts(adj.hsl);
   }
 
+  const lutRef = adj.lut;
+  const activeLut3D = lutRef && lutRef.id && lutRef.intensity > 0 ? getCachedLut3D(lutRef.id) : null;
+  const lutIntensity = activeLut3D && lutRef ? Math.max(0, Math.min(100, lutRef.intensity)) / 100 : 0;
+  const lutSampleOut: [number, number, number] = [0, 0, 0];
+
   const cx = w / 2;
   const cy = h / 2;
   const maxDist = Math.hypot(cx, cy) || 1;
@@ -904,10 +973,10 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
       const maskAlpha = maskRgba ? 1 - maskRgba[idx] / 255 : 1;
 
       if (maskAlpha <= 0) {
-        out[idx] = srcRgba[idx];
-        out[idx + 1] = srcRgba[idx + 1];
-        out[idx + 2] = srcRgba[idx + 2];
-        out[idx + 3] = srcRgba[idx + 3];
+        out[idx] = origRgba[idx];
+        out[idx + 1] = origRgba[idx + 1];
+        out[idx + 2] = origRgba[idx + 2];
+        out[idx + 3] = origRgba[idx + 3];
         continue;
       }
 
@@ -1004,6 +1073,26 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
         }
       }
 
+      if (activeLut3D && lutIntensity > 0) {
+        const rn = r <= 0 ? 0 : r >= 255 ? 1 : r / 255;
+        const gn = g <= 0 ? 0 : g >= 255 ? 1 : g / 255;
+        const bn = b <= 0 ? 0 : b >= 255 ? 1 : b / 255;
+        sampleLut3DTetrahedral(activeLut3D, rn, gn, bn, lutSampleOut);
+        const lr = lutSampleOut[0] * 255;
+        const lg = lutSampleOut[1] * 255;
+        const lb = lutSampleOut[2] * 255;
+        if (lutIntensity >= 1) {
+          r = lr;
+          g = lg;
+          b = lb;
+        } else {
+          const inv = 1 - lutIntensity;
+          r = r * inv + lr * lutIntensity;
+          g = g * inv + lg * lutIntensity;
+          b = b * inv + lb * lutIntensity;
+        }
+      }
+
       if (vigStrength > 0) {
         const d = Math.hypot(x - cx, y - cy) / maxDist;
         const factor = Math.max(0, 1 - vigStrength * d * d * 0.9);
@@ -1021,11 +1110,11 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
         out[idx + 1] = ng;
         out[idx + 2] = nb;
       } else {
-        out[idx] = Math.round(srcRgba[idx] * (1 - maskAlpha) + nr * maskAlpha);
-        out[idx + 1] = Math.round(srcRgba[idx + 1] * (1 - maskAlpha) + ng * maskAlpha);
-        out[idx + 2] = Math.round(srcRgba[idx + 2] * (1 - maskAlpha) + nb * maskAlpha);
+        out[idx] = Math.round(origRgba[idx] * (1 - maskAlpha) + nr * maskAlpha);
+        out[idx + 1] = Math.round(origRgba[idx + 1] * (1 - maskAlpha) + ng * maskAlpha);
+        out[idx + 2] = Math.round(origRgba[idx + 2] * (1 - maskAlpha) + nb * maskAlpha);
       }
-      out[idx + 3] = srcRgba[idx + 3];
+      out[idx + 3] = origRgba[idx + 3];
     }
   }
   return out;
@@ -1036,10 +1125,11 @@ export function applyPixelAdjustments(
   w: number,
   h: number,
   adj: AdjustmentValues,
-  maskRgba?: Uint8ClampedArray
+  maskRgba?: Uint8ClampedArray,
+  unadjustedRgba?: Uint8ClampedArray
 ): Uint8ClampedArray<ArrayBuffer> {
   const out = new Uint8ClampedArray(srcRgba.length);
-  return applyPixelAdjustmentsInto(srcRgba, out, w, h, adj, maskRgba);
+  return applyPixelAdjustmentsInto(srcRgba, out, w, h, adj, maskRgba, unadjustedRgba);
 }
 
 export function createPreviewAdjustmentContext(
@@ -1193,7 +1283,7 @@ export function createPreviewAdjustmentContext(
     }
 
     const activeMask = maskCanvas ? ensureMask(maskCanvas) : undefined;
-    applyPixelAdjustmentsInto(srcRgba, outputImageData.data, width, height, scaledAdj, activeMask);
+    applyPixelAdjustmentsInto(srcRgba, outputImageData.data, width, height, scaledAdj, activeMask, baseSrcData.data);
     outputCtx.putImageData(outputImageData, 0, 0);
     return outputCanvas;
   }
@@ -1263,6 +1353,11 @@ export function applyCanvasAdjustments(
 ): HTMLCanvasElement {
   const w = src.width;
   const h = src.height;
+  const origRgba =
+    maskCanvas && adj.blur > 0
+      ? src.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data
+      : undefined;
+
   const working = document.createElement("canvas");
   working.width = w;
   working.height = h;
@@ -1273,7 +1368,7 @@ export function applyCanvasAdjustments(
 
   const srcData = wctx.getImageData(0, 0, w, h);
   const maskData = maskCanvas ? maskCanvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, w, h).data : undefined;
-  const adjusted = applyPixelAdjustments(srcData.data, w, h, adj, maskData);
+  const adjusted = applyPixelAdjustments(srcData.data, w, h, adj, maskData, origRgba);
 
   const out = document.createElement("canvas");
   out.width = w;
@@ -1282,22 +1377,32 @@ export function applyCanvasAdjustments(
   return out;
 }
 
+export interface OutpaintBorders {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
 /**
  * Creates a clean transparent-border preview canvas + auto-masked border for Outpaint.
- * The preview and BEFORE comparison stay transparent; `fillCanvasForOutpaint` applies
+ * Preserves exact non-negative pixel offsets on each side.
+ * The preview and BEFORE comparison stay transparent; `fillTransparentForInpaint` applies
  * Edge Extend or Solid Color only inside the buffer sent to MI-GAN.
  */
 export function expandCanvasForOutpaint(
   src: HTMLCanvasElement,
-  targetW: number,
-  targetH: number,
-  anchorX: 0 | 1 | 2,
-  anchorY: 0 | 1 | 2
+  borders: OutpaintBorders
 ): { canvas: HTMLCanvasElement; mask: HTMLCanvasElement; offsetX: number; offsetY: number } {
-  const w = Math.max(src.width, Math.round(targetW));
-  const h = Math.max(src.height, Math.round(targetH));
-  const offsetX = Math.round(((w - src.width) * anchorX) / 2);
-  const offsetY = Math.round(((h - src.height) * anchorY) / 2);
+  const left = Math.max(0, Math.round(Number.isFinite(borders.left) ? borders.left : 0));
+  const right = Math.max(0, Math.round(Number.isFinite(borders.right) ? borders.right : 0));
+  const top = Math.max(0, Math.round(Number.isFinite(borders.top) ? borders.top : 0));
+  const bottom = Math.max(0, Math.round(Number.isFinite(borders.bottom) ? borders.bottom : 0));
+
+  const w = src.width + left + right;
+  const h = src.height + top + bottom;
+  const offsetX = left;
+  const offsetY = top;
 
   const canvas = document.createElement("canvas");
   canvas.width = w;
