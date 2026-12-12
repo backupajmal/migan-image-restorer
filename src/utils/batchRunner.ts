@@ -1,7 +1,23 @@
 import { WorkerInferenceError, type WorkerErrorPayload } from "../types/inference";
 import { applySharpenAndGrain } from "./compositing";
-import { applyAlphaMatteToRgba, refineAlphaMatte } from "./cutout";
+import {
+  applyAlphaMatteToRgba,
+  compositeCutoutResult,
+  decontaminateForegroundRgba,
+  DEFAULT_CUTOUT_OUTLINE,
+  DEFAULT_CUTOUT_TRIM,
+  refineAlphaMatte,
+  type CutoutOutlineOptions,
+  type CutoutTrimOptions
+} from "./cutout";
 import { encodeCanvasWithTargetSize, type ExportFormat } from "./exportImage";
+import { isSupportedImageFile, normalizeImageMimeType } from "./fileImport";
+import {
+  DEFAULT_METADATA_POLICY,
+  extractImageMetadata,
+  type ExtractedMetadata,
+  type MetadataPolicy
+} from "./imageMetadata";
 import {
   applyCanvasAdjustments,
   DEFAULT_ADJUSTMENTS,
@@ -16,6 +32,7 @@ import {
   type AdjustmentValues,
   type ResizeMode
 } from "./imageOps";
+import { ensureLutHydrated } from "./lutStorage";
 import { buildDeterministicOutputName, deduplicateFilenames } from "./zipPackager";
 
 export const BATCH_MAX_SOURCE_PIXELS = 64_000_000;
@@ -24,7 +41,7 @@ export const BATCH_MAX_ENHANCEMENT_STEPS = 4;
 export const BATCH_WATERMARK_LOGO_MAX_DIM = 512;
 export const BATCH_WATERMARK_LOGO_MAX_BYTES = 256 * 1024;
 
-export type BatchEnhanceMode = "span2x" | "span4x" | "denoise" | "face_restore" | "sharpen" | "sharpen_grain";
+export type BatchEnhanceMode = "span2x" | "span4x" | "denoise" | "face_restore" | "colorize" | "sharpen" | "sharpen_grain";
 export type BatchItemStatus = "queued" | "processing" | "done" | "error" | "cancelled";
 export type BatchRotateDeg = 0 | 90 | 180 | 270;
 export type BatchBgMode = "transparent" | "white" | "black" | "custom";
@@ -47,6 +64,7 @@ export interface BatchEnhanceStep {
   grainAmount: number;
   blendAmount: number;
   fidelityAmount: number;
+  saturationAmount: number;
 }
 
 export function createBatchEnhanceStep(
@@ -60,7 +78,8 @@ export function createBatchEnhanceStep(
     detailAmount: overrides.detailAmount ?? 45,
     grainAmount: overrides.grainAmount ?? 14,
     blendAmount: overrides.blendAmount ?? 85,
-    fidelityAmount: overrides.fidelityAmount ?? 70
+    fidelityAmount: overrides.fidelityAmount ?? 70,
+    saturationAmount: overrides.saturationAmount ?? 100
   };
 }
 
@@ -69,6 +88,10 @@ export interface BatchRecipe {
     enabled: boolean;
     threshold: number;
     feather: number;
+    outline?: CutoutOutlineOptions;
+    trimToSubject?: CutoutTrimOptions;
+    shiftEdge?: number;
+    decontaminate?: number;
   };
   enhancement: {
     enabled: boolean;
@@ -111,6 +134,7 @@ export interface BatchRecipe {
     suffix: string;
     bgMode: BatchBgMode;
     customBg: string;
+    metadataPolicy: MetadataPolicy;
   };
 }
 
@@ -118,7 +142,9 @@ export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
   cutout: {
     enabled: false,
     threshold: 50,
-    feather: 2
+    feather: 2,
+    outline: { ...DEFAULT_CUTOUT_OUTLINE },
+    trimToSubject: { ...DEFAULT_CUTOUT_TRIM }
   },
   enhancement: {
     enabled: false,
@@ -130,7 +156,8 @@ export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
         detailAmount: 45,
         grainAmount: 14,
         blendAmount: 85,
-        fidelityAmount: 70
+        fidelityAmount: 70,
+        saturationAmount: 100
       }
     ]
   },
@@ -170,7 +197,8 @@ export const DEFAULT_BATCH_RECIPE: BatchRecipe = {
     targetKb: "",
     suffix: "-restored",
     bgMode: "transparent",
-    customBg: "#f4f4f5"
+    customBg: "#f4f4f5",
+    metadataPolicy: DEFAULT_METADATA_POLICY
   }
 };
 
@@ -244,12 +272,13 @@ export interface BatchCutoutWorkerResult {
 export interface BatchRunnerDeps {
   decodeFile: (file: File) => Promise<HTMLCanvasElement>;
   runEnhanceWorker: (params: {
-    modelKey: "span2x" | "span4x" | "denoise" | "face_restore";
+    modelKey: "span2x" | "span4x" | "denoise" | "face_restore" | "colorize";
     width: number;
     height: number;
     imageRgba: ArrayBuffer;
     blendPct?: number;
     fidelityPct?: number;
+    saturationPct?: number;
     signal: AbortSignal;
     onProgress: (pct: number, label: string) => void;
   }) => Promise<BatchEnhanceWorkerResult>;
@@ -270,9 +299,11 @@ export interface BatchRunnerDeps {
   }) => Promise<BatchCutoutWorkerResult>;
   encodeOutput?: (
     canvas: HTMLCanvasElement,
-    recipe: BatchRecipe
+    recipe: BatchRecipe,
+    metadata?: ExtractedMetadata | null
   ) => Promise<{ blob: Blob; width: number; height: number }>;
   applyColor?: (canvas: HTMLCanvasElement, adj: AdjustmentValues) => HTMLCanvasElement;
+  hydrateLut?: (id: string) => Promise<unknown>;
   applySharpen?: (
     canvas: HTMLCanvasElement,
     detailAmount: number,
@@ -327,23 +358,56 @@ function canonicalizeValue(value: unknown): unknown {
   return sorted;
 }
 
-/**
- * Synchronous, deterministic, dependency-free hash of a BatchRecipe.
- * Recursively serializes every recipe field in canonical sorted-key order and produces a 16-char hex digest.
- */
-export function computeRecipeHash(recipe: BatchRecipe): string {
-  const canonical = JSON.stringify(canonicalizeValue(recipe));
-
+function hashStringHex16(input: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
-  for (let i = 0; i < canonical.length; i++) {
-    const ch = canonical.charCodeAt(i);
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
     h1 ^= ch;
     h1 = Math.imul(h1, 0x01000193);
     h2 ^= ch + ((i & 0xff) << 1);
     h2 = Math.imul(h2, 0x85ebca6b);
   }
   return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+let cachedLogoDataUrl: string | null = null;
+let cachedLogoDigest = "";
+
+/**
+ * Computes and caches a deterministic 16-char hex digest for watermark.logoDataUrl
+ * in a bounded single-entry cache keyed by the exact string value.
+ */
+export function computeWatermarkLogoDigest(logoDataUrl: string): string {
+  if (!logoDataUrl) return "";
+  if (logoDataUrl === cachedLogoDataUrl) {
+    return cachedLogoDigest;
+  }
+  const digest = hashStringHex16(logoDataUrl);
+  cachedLogoDataUrl = logoDataUrl;
+  cachedLogoDigest = digest;
+  return digest;
+}
+
+/**
+ * Synchronous, deterministic, dependency-free hash of a BatchRecipe.
+ * Recursively serializes every recipe field in canonical sorted-key order and produces a 16-char hex digest.
+ * Substitutes the cached digest for watermark.logoDataUrl so hashing stays O(1) with respect to logo size.
+ */
+export function computeRecipeHash(recipe: BatchRecipe): string {
+  const logoDataUrl = recipe.watermark?.logoDataUrl;
+  const recipeForHash =
+    typeof logoDataUrl === "string" && logoDataUrl.length > 0
+      ? {
+          ...recipe,
+          watermark: {
+            ...recipe.watermark,
+            logoDataUrl: computeWatermarkLogoDigest(logoDataUrl)
+          }
+        }
+      : recipe;
+  const canonical = JSON.stringify(canonicalizeValue(recipeForHash));
+  return hashStringHex16(canonical);
 }
 
 export function isBatchItemOutdated(item: BatchQueueItem, currentRecipeHash: string): boolean {
@@ -419,6 +483,9 @@ export function resolveEffectiveBg(
 }
 
 export function decodeFileToCanvas(file: File): Promise<HTMLCanvasElement> {
+  if (!isSupportedImageFile(file)) {
+    return Promise.reject(new Error(`Unsupported image file "${file.name}".`));
+  }
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
@@ -463,6 +530,9 @@ export function inspectFileForQueue(
   file: File,
   maxDim = 96
 ): Promise<{ width: number; height: number; thumbnailUrl: string }> {
+  if (!isSupportedImageFile(file)) {
+    return Promise.reject(new Error(`Unsupported image file "${file.name}".`));
+  }
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
@@ -586,11 +656,12 @@ export function prepareWatermarkLogoDataUrl(
   file: File
 ): Promise<{ dataUrl: string; name: string; width: number; height: number }> {
   const lowerName = file.name.toLowerCase();
+  const rawType = file.type.trim();
+  const normalizedType = normalizeImageMimeType(rawType);
   const isAllowedType =
-    file.type === "image/png" ||
-    file.type === "image/webp" ||
-    lowerName.endsWith(".png") ||
-    lowerName.endsWith(".webp");
+    rawType.length > 0
+      ? normalizedType === "image/png" || normalizedType === "image/webp"
+      : lowerName.endsWith(".png") || lowerName.endsWith(".webp");
   if (!isAllowedType) {
     return Promise.reject(new Error("Please choose a PNG or WebP logo image."));
   }
@@ -868,14 +939,16 @@ export class BatchQueueRunner {
     const extractRgbaBufferFn = this.deps.extractRgbaBuffer ?? defaultExtractRgbaBuffer;
     const encodeOutputFn =
       this.deps.encodeOutput ??
-      ((canvas, r) =>
+      ((canvas, r, metadata) =>
         encodeCanvasWithTargetSize(
           canvas,
           r.export.format,
           r.export.quality,
           Number(r.export.targetKb) || 0,
           r.transform.mode,
-          effectiveBg
+          effectiveBg,
+          metadata,
+          r.export.metadataPolicy
         ));
 
     const activeEnhancementSteps = recipe.enhancement.enabled
@@ -986,18 +1059,54 @@ export class BatchQueueRunner {
           if (signal.aborted) throw new BatchCancelledError();
 
           const rawAlpha = new Uint8ClampedArray(cutoutRes.alpha);
+          const shiftEdge = recipe.cutout.shiftEdge ?? 0;
+          const decontaminate = recipe.cutout.decontaminate ?? 0;
           const refinedMatte = refineAlphaMatte(
             rawAlpha,
             cutoutRes.width,
             cutoutRes.height,
             recipe.cutout.threshold,
-            recipe.cutout.feather
+            recipe.cutout.feather,
+            undefined,
+            shiftEdge
           );
-          const cutoutRgba = applyAlphaMatteToRgba(srcRgba, refinedMatte);
+          const fgRgba =
+            decontaminate > 0
+              ? decontaminateForegroundRgba(srcRgba, refinedMatte, cutoutRes.width, cutoutRes.height, decontaminate)
+              : srcRgba;
+          const outlineOpt = recipe.cutout.outline;
+          const trimOpt = recipe.cutout.trimToSubject;
+          const outlineActive = Boolean(
+            outlineOpt && outlineOpt.enabled && outlineOpt.width > 0 && outlineOpt.opacity > 0
+          );
+          const trimActive = Boolean(trimOpt && trimOpt.enabled);
+
+          let outRgba: Uint8ClampedArray;
+          let outWidth = cutoutRes.width;
+          let outHeight = cutoutRes.height;
+
+          if (outlineActive || trimActive) {
+            const composited = compositeCutoutResult(
+              fgRgba,
+              refinedMatte,
+              cutoutRes.width,
+              cutoutRes.height,
+              {
+                backdrop: { mode: "transparent" },
+                outline: outlineActive ? outlineOpt : undefined,
+                trim: trimActive ? trimOpt : undefined
+              }
+            );
+            outRgba = composited.rgba;
+            outWidth = composited.width;
+            outHeight = composited.height;
+          } else {
+            outRgba = applyAlphaMatteToRgba(fgRgba, refinedMatte);
+          }
           const next = createCanvasFromRgbaFn(
-            cutoutRgba.buffer as ArrayBuffer,
-            cutoutRes.width,
-            cutoutRes.height
+            outRgba.buffer as ArrayBuffer,
+            outWidth,
+            outHeight
           );
           releaseCanvas(workingCanvas);
           workingCanvas = next;
@@ -1007,6 +1116,12 @@ export class BatchQueueRunner {
         // Step 2: Color & Tone adjustments
         if (recipe.color.enabled && !isDefaultAdjustments(recipe.color.adjustments)) {
           onItemUpdate(item.id, { progress: 36, stageLabel: "Color & Tone…" });
+          const lutId = recipe.color.adjustments.lut?.id;
+          if (lutId) {
+            const hydrateLutFn = this.deps.hydrateLut ?? ensureLutHydrated;
+            await hydrateLutFn(lutId);
+            if (signal.aborted) throw new BatchCancelledError();
+          }
           const next = applyColorFn(workingCanvas, recipe.color.adjustments);
           if (next !== workingCanvas) releaseCanvas(workingCanvas);
           workingCanvas = next;
@@ -1068,7 +1183,9 @@ export class BatchQueueRunner {
               }
 
               const defaultActionLabel =
-                mode === "denoise"
+                mode === "colorize"
+                  ? "Colorizing 1×"
+                  : mode === "denoise"
                   ? "Denoising 1×"
                   : mode === "face_restore"
                   ? "Restoring faces"
@@ -1088,6 +1205,7 @@ export class BatchQueueRunner {
                 imageRgba: rgbaBuf,
                 blendPct: step.blendAmount ?? 85,
                 fidelityPct: step.fidelityAmount ?? 70,
+                saturationPct: step.saturationAmount ?? 100,
                 signal,
                 onProgress: (pct, label) => {
                   const mapped = stepStart + Math.round((pct / 100) * Math.max(1, stepEnd - stepStart));
@@ -1133,9 +1251,18 @@ export class BatchQueueRunner {
           if (signal.aborted) throw new BatchCancelledError();
         }
 
-        // Step 6: Export encoding
+        // Step 6: Export encoding (with per-item source metadata extraction & policy application)
         onItemUpdate(item.id, { progress: 93, stageLabel: "Encoding…" });
-        const encoded = await encodeOutputFn(workingCanvas, recipe);
+        let itemMetadata: ExtractedMetadata | null = null;
+        if (recipe.export.metadataPolicy !== "strip_all" && item.file) {
+          try {
+            itemMetadata = await extractImageMetadata(item.file, item.file.type);
+          } catch {
+            itemMetadata = null;
+          }
+          if (signal.aborted) throw new BatchCancelledError();
+        }
+        const encoded = await encodeOutputFn(workingCanvas, recipe, itemMetadata);
         if (signal.aborted) throw new BatchCancelledError();
 
         const outputName =
