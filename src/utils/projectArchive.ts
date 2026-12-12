@@ -1,12 +1,23 @@
 import {
+  MAX_EDIT_STATES,
+  MAX_MASK_COMMANDS,
   MAX_SOURCE_PIXELS,
   SESSION_SCHEMA_VERSION,
   type EditOperation,
   type MaskCommand,
+  type MorphOp,
   type PersistedEditState,
   type PersistedSession,
+  type Point,
+  type SelectionMode,
   type WorkspaceTab
 } from "../types/document";
+import {
+  deserializeExtractedMetadata,
+  serializeExtractedMetadata,
+  type SerializedExtractedMetadata
+} from "./imageMetadata";
+import type { Rect } from "./maskRoi";
 import { generateProjectId } from "./sessionStorage";
 import {
   createYieldState,
@@ -20,6 +31,59 @@ import {
 export const KROMA_ARCHIVE_EXTENSION = ".kroma";
 export const KROMA_MANIFEST_NAME = "manifest.json";
 export const KROMA_ARCHIVE_FORMAT = "kroma-project";
+export const MAX_ARCHIVE_EDIT_STATES = MAX_EDIT_STATES;
+const MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER = 4;
+export const MAX_ARCHIVE_TOTAL_PIXELS = MAX_SOURCE_PIXELS * MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER;
+const IMAGE_HEADER_SNIFF_BYTES = 65_536;
+
+export const SAFE_RASTER_MIME_TYPES = new Set<string>([
+  "image/png",
+  "image/jpeg",
+  "image/webp"
+]);
+
+export type SafeRasterMimeType = "image/png" | "image/jpeg" | "image/webp";
+
+export function normalizeSafeRasterMimeType(mime: unknown): SafeRasterMimeType | null {
+  if (typeof mime !== "string") {
+    return null;
+  }
+  const baseType = mime.trim().toLowerCase().split(";")[0].trim();
+  if (!SAFE_RASTER_MIME_TYPES.has(baseType)) {
+    return null;
+  }
+  return baseType as SafeRasterMimeType;
+}
+
+export function isSafeRasterMimeType(mime: unknown): boolean {
+  return normalizeSafeRasterMimeType(mime) !== null;
+}
+
+function validateArchiveMimeType(
+  raw: unknown,
+  fallback: SafeRasterMimeType,
+  label: string
+): SafeRasterMimeType {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== "string") {
+    throw new ProjectArchiveError(
+      `Invalid .kroma project file: ${label} has a non-string MIME type.`
+    );
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "") {
+    return fallback;
+  }
+  const baseType = trimmed.split(";")[0].trim();
+  if (!SAFE_RASTER_MIME_TYPES.has(baseType)) {
+    throw new ProjectArchiveError(
+      `Invalid .kroma project file: unsupported MIME type "${baseType || trimmed}" for ${label}.`
+    );
+  }
+  return baseType as SafeRasterMimeType;
+}
 
 const VALID_WORKSPACES = new Set<WorkspaceTab>([
   "restore",
@@ -60,7 +124,7 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-const BASE64_CHAR_CHUNK_SIZE = 512 * 1024; // Must be a multiple of 4
+export const BASE64_CHAR_CHUNK_SIZE = 512 * 1024; // Must be a multiple of 4
 
 async function base64ToUint8Async(b64: string, yieldState: YieldState): Promise<Uint8Array> {
   const normalized = /[\t\n\f\r ]/.test(b64) ? b64.replace(/[\t\n\f\r ]+/g, "") : b64;
@@ -118,9 +182,82 @@ function serializeMaskCommands(commands: MaskCommand[]): SerializedMaskCommand[]
   });
 }
 
-async function deserializeMaskCommands(raw: unknown): Promise<MaskCommand[]> {
+export const MAX_MASK_COMMAND_POINTS = 10_000;
+export const MIN_MASK_BRUSH_SIZE = 1;
+export const MAX_MASK_BRUSH_SIZE = 512;
+export const MIN_MASK_MORPH_RADIUS = 1;
+export const MAX_MASK_MORPH_RADIUS = 64;
+
+const DEFAULT_COORD_MARGIN = 64;
+const VALID_MORPH_OPS = new Set<MorphOp>(["grow", "shrink", "smooth", "fillHoles"]);
+const VALID_SELECTION_MODES = new Set<SelectionMode>(["add", "subtract"]);
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function validatePoint(
+  raw: unknown,
+  width: number,
+  height: number,
+  margin: number,
+  label: string
+): Point {
+  if (!raw || typeof raw !== "object") {
+    throw new ProjectArchiveError(`Invalid .kroma archive: malformed point in ${label}.`);
+  }
+  const { x, y } = raw as { x?: unknown; y?: unknown };
+  if (!isFiniteNumber(x) || !isFiniteNumber(y)) {
+    throw new ProjectArchiveError(`Invalid .kroma archive: non-finite coordinates in ${label}.`);
+  }
+  if (x < -margin || x > width + margin || y < -margin || y > height + margin) {
+    throw new ProjectArchiveError(`Invalid .kroma archive: coordinates out of bounds in ${label}.`);
+  }
+  return { x, y };
+}
+
+function validateRect(
+  raw: unknown,
+  width: number,
+  height: number,
+  margin: number,
+  label: string
+): Rect {
+  if (!raw || typeof raw !== "object") {
+    throw new ProjectArchiveError(`Invalid .kroma archive: malformed rect in ${label}.`);
+  }
+  const { x, y, w, h } = raw as { x?: unknown; y?: unknown; w?: unknown; h?: unknown };
+  if (!isFiniteNumber(x) || !isFiniteNumber(y) || !isFiniteNumber(w) || !isFiniteNumber(h)) {
+    throw new ProjectArchiveError(`Invalid .kroma archive: non-finite rect fields in ${label}.`);
+  }
+  if (w < 0 || h < 0) {
+    throw new ProjectArchiveError(`Invalid .kroma archive: negative rect dimensions in ${label}.`);
+  }
+  if (
+    x < -margin ||
+    y < -margin ||
+    x > width + margin ||
+    y > height + margin ||
+    x + w > width + margin ||
+    y + h > height + margin
+  ) {
+    throw new ProjectArchiveError(`Invalid .kroma archive: rect out of bounds in ${label}.`);
+  }
+  return { x, y, w, h };
+}
+
+async function deserializeMaskCommands(
+  raw: unknown,
+  width: number,
+  height: number
+): Promise<MaskCommand[]> {
   if (!Array.isArray(raw)) {
     throw new ProjectArchiveError("Invalid .kroma archive: mask commands must be an array.");
+  }
+  if (raw.length > MAX_MASK_COMMANDS) {
+    throw new ProjectArchiveError(
+      `Invalid .kroma archive: mask command count (${raw.length}) exceeds maximum of ${MAX_MASK_COMMANDS}.`
+    );
   }
   const yieldState = createYieldState();
   const commands: MaskCommand[] = [];
@@ -130,24 +267,136 @@ async function deserializeMaskCommands(raw: unknown): Promise<MaskCommand[]> {
       throw new ProjectArchiveError(`Invalid .kroma archive: malformed mask command at index ${idx}.`);
     }
     const cmd = item as Record<string, unknown>;
-    if (cmd.kind === "patch") {
-      if (typeof cmd.dataBase64 !== "string") {
-        throw new ProjectArchiveError(`Invalid .kroma archive: missing patch data at mask command ${idx}.`);
+    const label = `mask command ${idx}`;
+    switch (cmd.kind) {
+      case "stroke": {
+        if (typeof cmd.eraser !== "boolean") {
+          throw new ProjectArchiveError(`Invalid .kroma archive: invalid eraser flag at ${label}.`);
+        }
+        if (
+          !isFiniteNumber(cmd.brush) ||
+          cmd.brush < MIN_MASK_BRUSH_SIZE ||
+          cmd.brush > MAX_MASK_BRUSH_SIZE
+        ) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: brush size out of range at ${label}.`);
+        }
+        if (!isFiniteNumber(cmd.hardness) || cmd.hardness < 0 || cmd.hardness > 100) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: hardness out of range at ${label}.`);
+        }
+        if (!isFiniteNumber(cmd.opacity) || cmd.opacity < 0 || cmd.opacity > 100) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: opacity out of range at ${label}.`);
+        }
+        if (!Array.isArray(cmd.points)) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: stroke points must be an array at ${label}.`);
+        }
+        if (cmd.points.length > MAX_MASK_COMMAND_POINTS) {
+          throw new ProjectArchiveError(
+            `Invalid .kroma archive: stroke point count (${cmd.points.length}) exceeds maximum of ${MAX_MASK_COMMAND_POINTS} at ${label}.`
+          );
+        }
+        const margin = cmd.brush;
+        const points: Point[] = [];
+        for (let pIdx = 0; pIdx < cmd.points.length; pIdx++) {
+          points.push(validatePoint(cmd.points[pIdx], width, height, margin, label));
+        }
+        commands.push({
+          kind: "stroke",
+          eraser: cmd.eraser,
+          brush: cmd.brush,
+          hardness: cmd.hardness,
+          opacity: cmd.opacity,
+          points
+        });
+        break;
       }
-      let data: Uint8Array;
-      try {
-        data = await base64ToUint8Async(cmd.dataBase64, yieldState);
-      } catch {
-        throw new ProjectArchiveError(`Invalid .kroma archive: corrupted patch data at mask command ${idx}.`);
+      case "box": {
+        const rect = validateRect(cmd.rect, width, height, DEFAULT_COORD_MARGIN, label);
+        if (cmd.mode !== undefined) {
+          if (typeof cmd.mode !== "string" || !VALID_SELECTION_MODES.has(cmd.mode as SelectionMode)) {
+            throw new ProjectArchiveError(`Invalid .kroma archive: invalid box mode at ${label}.`);
+          }
+          commands.push({ kind: "box", rect, mode: cmd.mode as SelectionMode });
+        } else {
+          commands.push({ kind: "box", rect });
+        }
+        break;
       }
-      commands.push({
-        kind: "patch",
-        rect: cmd.rect as { x: number; y: number; w: number; h: number },
-        data,
-        mode: cmd.mode === "subtract" ? "subtract" : "add"
-      });
-    } else {
-      commands.push(item as MaskCommand);
+      case "lasso": {
+        if (!Array.isArray(cmd.points)) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: lasso points must be an array at ${label}.`);
+        }
+        if (cmd.points.length > MAX_MASK_COMMAND_POINTS) {
+          throw new ProjectArchiveError(
+            `Invalid .kroma archive: lasso point count (${cmd.points.length}) exceeds maximum of ${MAX_MASK_COMMAND_POINTS} at ${label}.`
+          );
+        }
+        const points: Point[] = [];
+        for (let pIdx = 0; pIdx < cmd.points.length; pIdx++) {
+          points.push(validatePoint(cmd.points[pIdx], width, height, DEFAULT_COORD_MARGIN, label));
+        }
+        if (cmd.mode !== undefined) {
+          if (typeof cmd.mode !== "string" || !VALID_SELECTION_MODES.has(cmd.mode as SelectionMode)) {
+            throw new ProjectArchiveError(`Invalid .kroma archive: invalid lasso mode at ${label}.`);
+          }
+          commands.push({ kind: "lasso", points, mode: cmd.mode as SelectionMode });
+        } else {
+          commands.push({ kind: "lasso", points });
+        }
+        break;
+      }
+      case "patch": {
+        const rect = validateRect(cmd.rect, width, height, DEFAULT_COORD_MARGIN, label);
+        if (typeof cmd.mode !== "string" || !VALID_SELECTION_MODES.has(cmd.mode as SelectionMode)) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: invalid patch mode at ${label}.`);
+        }
+        if (typeof cmd.dataBase64 !== "string") {
+          throw new ProjectArchiveError(`Invalid .kroma archive: missing patch data at ${label}.`);
+        }
+        let data: Uint8Array;
+        try {
+          data = await base64ToUint8Async(cmd.dataBase64, yieldState);
+        } catch {
+          throw new ProjectArchiveError(`Invalid .kroma archive: corrupted patch data at ${label}.`);
+        }
+        commands.push({
+          kind: "patch",
+          rect,
+          data,
+          mode: cmd.mode as SelectionMode
+        });
+        break;
+      }
+      case "morph": {
+        if (typeof cmd.op !== "string" || !VALID_MORPH_OPS.has(cmd.op as MorphOp)) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: invalid morph operation at ${label}.`);
+        }
+        if (
+          !isFiniteNumber(cmd.radius) ||
+          cmd.radius < MIN_MASK_MORPH_RADIUS ||
+          cmd.radius > MAX_MASK_MORPH_RADIUS
+        ) {
+          throw new ProjectArchiveError(`Invalid .kroma archive: morph radius out of range at ${label}.`);
+        }
+        commands.push({
+          kind: "morph",
+          op: cmd.op as MorphOp,
+          radius: cmd.radius
+        });
+        break;
+      }
+      case "invert":
+        commands.push({ kind: "invert" });
+        break;
+      case "selectAll":
+        commands.push({ kind: "selectAll" });
+        break;
+      case "clear":
+        commands.push({ kind: "clear" });
+        break;
+      default:
+        throw new ProjectArchiveError(
+          `Invalid .kroma archive: unknown mask command kind "${cmd.kind}" at ${label}.`
+        );
     }
     await maybeYield(yieldState);
   }
@@ -177,6 +426,7 @@ interface ArchiveManifest {
       width: number;
       height: number;
       format: string;
+      metadata?: SerializedExtractedMetadata;
     };
     working: {
       width: number;
@@ -231,6 +481,163 @@ function validateDimensions(width: unknown, height: unknown, label: string, maxP
       `Cannot import .kroma archive: ${label} (${width.toLocaleString()} × ${height.toLocaleString()}) exceeds the ${(maxPixels / 1e6).toFixed(0)} MP browser memory limit.`
     );
   }
+}
+
+/**
+ * Inspects binary image header bytes (PNG, JPEG, WebP, GIF, BMP) to extract actual pixel dimensions
+ * without decoding full pixel buffers. Returns null if the bytes do not match a recognized header.
+ */
+export function parseImageHeaderDimensions(
+  bytes: Uint8Array
+): { width: number; height: number } | null {
+  if (bytes.byteLength < 10) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  // PNG: 8-byte signature + IHDR chunk (length 4, "IHDR" 4, width 4, height 4)
+  if (
+    bytes.byteLength >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a &&
+    bytes[12] === 0x49 &&
+    bytes[13] === 0x48 &&
+    bytes[14] === 0x44 &&
+    bytes[15] === 0x52
+  ) {
+    return {
+      width: view.getUint32(16, false),
+      height: view.getUint32(20, false)
+    };
+  }
+
+  // JPEG: SOI 0xFF 0xD8 followed by markers until SOF*
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 1 < bytes.byteLength) {
+      while (offset < bytes.byteLength && bytes[offset] !== 0xff) {
+        offset += 1;
+      }
+      while (offset < bytes.byteLength && bytes[offset] === 0xff) {
+        offset += 1;
+      }
+      if (offset >= bytes.byteLength) break;
+      const marker = bytes[offset];
+      offset += 1;
+
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (marker === 0xd9 || marker === 0xda) {
+        break;
+      }
+      if (offset + 2 > bytes.byteLength) break;
+      const segmentLength = view.getUint16(offset, false);
+      if (segmentLength < 2 || offset + segmentLength > bytes.byteLength) {
+        break;
+      }
+
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segmentLength >= 7 && offset + 7 <= bytes.byteLength) {
+        return {
+          height: view.getUint16(offset + 3, false),
+          width: view.getUint16(offset + 5, false)
+        };
+      }
+      offset += segmentLength;
+    }
+    return null;
+  }
+
+  // WebP: RIFF....WEBP + VP8X / VP8  / VP8L
+  if (
+    bytes.byteLength >= 25 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const chunk =
+      String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunk === "VP8X" && bytes.byteLength >= 30) {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      return { width, height };
+    }
+    if (
+      chunk === "VP8 " &&
+      bytes.byteLength >= 30 &&
+      bytes[23] === 0x9d &&
+      bytes[24] === 0x01 &&
+      bytes[25] === 0x2a
+    ) {
+      return {
+        width: view.getUint16(26, true) & 0x3fff,
+        height: view.getUint16(28, true) & 0x3fff
+      };
+    }
+    if (chunk === "VP8L" && bytes[20] === 0x2f) {
+      const bits = view.getUint32(21, true);
+      return {
+        width: (bits & 0x3fff) + 1,
+        height: ((bits >> 14) & 0x3fff) + 1
+      };
+    }
+  }
+
+  // GIF: GIF87a / GIF89a
+  if (
+    bytes.byteLength >= 10 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return {
+      width: view.getUint16(6, true),
+      height: view.getUint16(8, true)
+    };
+  }
+
+  // BMP: BM
+  if (bytes.byteLength >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    const dibSize = view.getUint32(14, true);
+    if (dibSize >= 40) {
+      return {
+        width: Math.abs(view.getInt32(18, true)),
+        height: Math.abs(view.getInt32(22, true))
+      };
+    }
+    if (dibSize === 12) {
+      return {
+        width: view.getUint16(18, true),
+        height: view.getUint16(20, true)
+      };
+    }
+  }
+
+  return null;
+}
+
+async function readBlobHeaderBytes(blob: Blob, maxBytes = IMAGE_HEADER_SNIFF_BYTES): Promise<Uint8Array> {
+  const head =
+    typeof blob.slice === "function" ? blob.slice(0, Math.min(blob.size, maxBytes)) : blob;
+  const buf = await head.arrayBuffer();
+  return new Uint8Array(buf, 0, Math.min(buf.byteLength, maxBytes));
 }
 
 /**
@@ -292,7 +699,15 @@ export async function serializeProjectArchive(session: PersistedSession): Promis
     imgInfo: session.imgInfo,
     document: {
       id: session.document.id,
-      original: { ...session.document.original },
+      original: {
+        fileName: session.document.original.fileName,
+        width: session.document.original.width,
+        height: session.document.original.height,
+        format: session.document.original.format,
+        metadata: session.document.original.metadata
+          ? serializeExtractedMetadata(session.document.original.metadata)
+          : undefined
+      },
       working: { ...session.document.working },
       operations: [...session.document.operations],
       mask: {
@@ -392,6 +807,12 @@ export async function deserializeProjectArchive(
     throw new ProjectArchiveError("Invalid .kroma project file: archive contains no edit states.");
   }
 
+  if (m.editStates.length > MAX_ARCHIVE_EDIT_STATES) {
+    throw new ProjectArchiveError(
+      `Cannot import .kroma archive: archive contains ${m.editStates.length} edit states, exceeding the maximum of ${MAX_ARCHIVE_EDIT_STATES}.`
+    );
+  }
+
   if (
     typeof m.editStateIdx !== "number" ||
     !Number.isInteger(m.editStateIdx) ||
@@ -401,71 +822,142 @@ export async function deserializeProjectArchive(
     throw new ProjectArchiveError("Invalid .kroma project file: editStateIdx is out of bounds.");
   }
 
-  const commands = await deserializeMaskCommands(m.document.mask.commands);
+  const commands = await deserializeMaskCommands(
+    m.document.mask.commands,
+    m.document.working.width,
+    m.document.working.height
+  );
   const commandIdx =
     typeof m.document.mask.commandIdx === "number" && Number.isInteger(m.document.mask.commandIdx)
       ? Math.max(0, Math.min(m.document.mask.commandIdx, commands.length))
       : commands.length;
 
-  const editStates: PersistedEditState[] = m.editStates.map((state, idx) => {
-    if (!state || typeof state !== "object" || typeof state.file !== "string") {
+  const maxTotalPixels = maxSourcePixels * MAX_ARCHIVE_TOTAL_PIXELS_MULTIPLIER;
+  let totalPixels = 0;
+  const yieldState = createYieldState();
+  const seenStateFiles = new Set<string>();
+
+  const assertTotalPixelBudget = (pixelsToAdd: number) => {
+    totalPixels += pixelsToAdd;
+    if (totalPixels > maxTotalPixels) {
+      throw new ProjectArchiveError(
+        `Cannot import .kroma archive: total image pixels exceed the ${(maxTotalPixels / 1e6).toFixed(0)} MP archive memory limit.`
+      );
+    }
+  };
+
+  const editStates: PersistedEditState[] = [];
+  for (let idx = 0; idx < m.editStates.length; idx++) {
+    const state = m.editStates[idx];
+    if (!state || typeof state !== "object" || typeof state.file !== "string" || !state.file) {
       throw new ProjectArchiveError(`Invalid .kroma project file: malformed edit state at index ${idx}.`);
     }
+    if (seenStateFiles.has(state.file)) {
+      throw new ProjectArchiveError(
+        `Invalid .kroma project file: duplicate edit state image reference "${state.file}".`
+      );
+    }
+    seenStateFiles.add(state.file);
+
     validateDimensions(state.width, state.height, `edit state ${idx}`, maxSourcePixels);
+    const mimeType = validateArchiveMimeType(state.mimeType, "image/png", `edit state ${idx}`);
     const entryBlob = entries.get(state.file);
     if (!entryBlob || entryBlob.size === 0) {
       throw new ProjectArchiveError(`Invalid .kroma project file: missing image payload "${state.file}".`);
     }
-    return {
-      imageBlob: entryBlob.slice(0, entryBlob.size, state.mimeType || "image/png"),
+    const headerDims = parseImageHeaderDimensions(await readBlobHeaderBytes(entryBlob));
+    if (headerDims) {
+      validateDimensions(headerDims.width, headerDims.height, `edit state ${idx}`, maxSourcePixels);
+    }
+    const statePixels = headerDims
+      ? Math.max(state.width * state.height, headerDims.width * headerDims.height)
+      : state.width * state.height;
+    assertTotalPixelBudget(statePixels);
+
+    editStates.push({
+      imageBlob: entryBlob.slice(0, entryBlob.size, mimeType),
       width: state.width,
       height: state.height,
       crop: state.crop,
       op: state.op
-    };
-  });
+    });
+    await maybeYield(yieldState);
+  }
 
   let checkpointBlob: Blob | undefined;
-  if (m.document.mask.checkpointFile) {
+  if (m.document.mask.checkpointFile !== undefined) {
+    if (typeof m.document.mask.checkpointFile !== "string" || !m.document.mask.checkpointFile) {
+      throw new ProjectArchiveError("Invalid .kroma project file: malformed mask checkpoint metadata.");
+    }
+    const checkpointMimeType = validateArchiveMimeType(
+      m.document.mask.checkpointMimeType,
+      "image/png",
+      "mask checkpoint"
+    );
     const cpBlob = entries.get(m.document.mask.checkpointFile);
     if (!cpBlob || cpBlob.size === 0) {
       throw new ProjectArchiveError(
         `Invalid .kroma project file: missing mask checkpoint "${m.document.mask.checkpointFile}".`
       );
     }
-    checkpointBlob = cpBlob.slice(
-      0,
-      cpBlob.size,
-      m.document.mask.checkpointMimeType || "image/png"
-    );
+    const cpHeaderDims = parseImageHeaderDimensions(await readBlobHeaderBytes(cpBlob));
+    if (cpHeaderDims) {
+      validateDimensions(cpHeaderDims.width, cpHeaderDims.height, "mask checkpoint", maxSourcePixels);
+      assertTotalPixelBudget(cpHeaderDims.width * cpHeaderDims.height);
+    } else {
+      assertTotalPixelBudget(m.document.working.width * m.document.working.height);
+    }
+    checkpointBlob = cpBlob.slice(0, cpBlob.size, checkpointMimeType);
+    await maybeYield(yieldState);
   }
 
   let result: PersistedSession["result"];
-  if (m.result) {
+  if (m.result !== undefined) {
+    if (!m.result || typeof m.result !== "object" || typeof m.result.file !== "string") {
+      throw new ProjectArchiveError("Invalid .kroma project file: malformed result metadata.");
+    }
     validateDimensions(m.result.width, m.result.height, "result image", maxSourcePixels);
+    const resultMimeType = validateArchiveMimeType(m.result.mimeType, "image/png", "result image");
     const resBlob = entries.get(m.result.file);
     if (!resBlob || resBlob.size === 0) {
       throw new ProjectArchiveError(
         `Invalid .kroma project file: missing result image "${m.result.file}".`
       );
     }
+    const resHeaderDims = parseImageHeaderDimensions(await readBlobHeaderBytes(resBlob));
+    if (resHeaderDims) {
+      validateDimensions(resHeaderDims.width, resHeaderDims.height, "result image", maxSourcePixels);
+    }
+    const resultPixels = resHeaderDims
+      ? Math.max(m.result.width * m.result.height, resHeaderDims.width * resHeaderDims.height)
+      : m.result.width * m.result.height;
+    assertTotalPixelBudget(resultPixels);
     result = {
-      blob: resBlob.slice(0, resBlob.size, m.result.mimeType || "image/png"),
+      blob: resBlob.slice(0, resBlob.size, resultMimeType),
       width: m.result.width,
       height: m.result.height,
       showResult: Boolean(m.result.showResult)
     };
+    await maybeYield(yieldState);
   }
 
   let thumbnailBlob: Blob | undefined;
-  if (m.thumbnail) {
+  if (m.thumbnail !== undefined) {
+    if (!m.thumbnail || typeof m.thumbnail !== "object" || typeof m.thumbnail.file !== "string") {
+      throw new ProjectArchiveError("Invalid .kroma project file: malformed thumbnail metadata.");
+    }
+    const thumbnailMimeType = validateArchiveMimeType(
+      m.thumbnail.mimeType,
+      "image/jpeg",
+      "thumbnail"
+    );
     const thumbBlob = entries.get(m.thumbnail.file);
     if (thumbBlob && thumbBlob.size > 0) {
-      thumbnailBlob = thumbBlob.slice(
-        0,
-        thumbBlob.size,
-        m.thumbnail.mimeType || "image/jpeg"
-      );
+      const thumbHeaderDims = parseImageHeaderDimensions(await readBlobHeaderBytes(thumbBlob));
+      if (thumbHeaderDims) {
+        validateDimensions(thumbHeaderDims.width, thumbHeaderDims.height, "thumbnail image", maxSourcePixels);
+      }
+      thumbnailBlob = thumbBlob.slice(0, thumbBlob.size, thumbnailMimeType);
     }
   }
 
@@ -482,7 +974,8 @@ export async function deserializeProjectArchive(
         fileName: m.document.original.fileName,
         width: m.document.original.width,
         height: m.document.original.height,
-        format: typeof m.document.original.format === "string" ? m.document.original.format : "image/png"
+        format: typeof m.document.original.format === "string" ? m.document.original.format : "image/png",
+        metadata: deserializeExtractedMetadata(m.document.original.metadata)
       },
       working: {
         width: m.document.working.width,

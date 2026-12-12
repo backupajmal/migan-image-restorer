@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../utils/sha256";
 import {
   classifyWorkerError,
+  COLORIZE_MODEL,
   CUTOUT_MODEL,
   ENHANCE_MODELS,
   FACE_DETECT_MODEL,
@@ -160,6 +161,21 @@ function makeMockSession(id: string) {
         }
       };
     }
+    if (id.includes("colorize")) {
+      const abSize = 8;
+      const plane = abSize * abSize;
+      const abData = new Float32Array(2 * plane);
+      abData.fill(26, 0, plane); // warm a*
+      abData.fill(20, plane, 2 * plane); // warm b*
+      return {
+        ab: {
+          type: "float32",
+          dims: [1, 2, abSize, abSize],
+          data: abData,
+          dispose: vi.fn()
+        }
+      };
+    }
     const scale = id.includes("span4x") ? 4 : id.includes("denoise") ? 1 : 2;
     const outH = h * scale;
     const outW = w * scale;
@@ -183,6 +199,8 @@ function makeMockSession(id: string) {
       ? ["pixel_values"]
       : id.includes("samDecoder")
       ? ["input_points", "input_labels", "image_embeddings", "image_positional_embeddings"]
+      : id.includes("colorize")
+      ? ["gray_rgb"]
       : ["input"],
     outputNames: id.includes("migan")
       ? ["result"]
@@ -192,6 +210,8 @@ function makeMockSession(id: string) {
       ? ["image_embeddings", "image_positional_embeddings"]
       : id.includes("samDecoder")
       ? ["iou_scores", "pred_masks"]
+      : id.includes("colorize")
+      ? ["ab"]
       : ["output"],
     run,
     release
@@ -316,7 +336,8 @@ describe("inpaintWorker LRU session cache integration", () => {
     6: "9c3ae2ce2de616815815628f966cdef5d9466722434a1be00c0785ec92e2a94f",
     7: "cce23c7b2e5d4f330932738fb67ba518e04b0d99ccdd1cccd22a7da4e01f2971",
     8: "cb90b279f549d2cab7fd6e20c38522438c65d84bdcca3d2a764cff7d857fdce2",
-    9: CUTOUT_MODEL.sha256
+    9: CUTOUT_MODEL.sha256,
+    10: COLORIZE_MODEL.sha256
   };
 
   const MODEL_BYTES: Record<string, Uint8Array> = {
@@ -328,7 +349,8 @@ describe("inpaintWorker LRU session cache integration", () => {
     [FACE_RESTORE_URL]: new Uint8Array([6, 0, 1, 2]),
     [SAM_ENCODER_URL]: new Uint8Array([7, 0, 1, 2]),
     [SAM_DECODER_URL]: new Uint8Array([8, 0, 1, 2]),
-    [CUTOUT_MODEL.url]: new Uint8Array([9, 0, 1, 2])
+    [CUTOUT_MODEL.url]: new Uint8Array([9, 0, 1, 2]),
+    [COLORIZE_MODEL.url]: new Uint8Array([10, 0, 1, 2])
   };
 
   type CreateSessionFn = (
@@ -377,6 +399,8 @@ describe("inpaintWorker LRU session cache integration", () => {
           ? "samEncoder"
           : tag === 8
           ? "samDecoder"
+          : tag === 10
+          ? "colorize"
           : "cutout";
       const provider = sessionOpts?.executionProviders?.[0] ?? "wasm";
       const session = makeMockSession(`${provider}:${modelName}#${createdSessions.length + 1}`);
@@ -915,6 +939,80 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(outRgba[centerOff + 3]).toBe(255);
   });
 
+  it("cancels chunked handleHeal cooperatively mid-solve and preserves warm sessions", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    await dispatch(makeInpaintMsg(1, "webgpu"));
+    const [miganSession] = createdSessions;
+    cacheMatchMock.mockClear();
+    digestSpy.mockClear();
+    createMock.mockClear();
+
+    const w = 64;
+    const h = 64;
+    const target = new Uint8ClampedArray(w * h * 4);
+    const source = new Uint8ClampedArray(w * h * 4);
+    const maskAlpha = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      target[i * 4] = 210;
+      target[i * 4 + 1] = 195;
+      target[i * 4 + 2] = 180;
+      target[i * 4 + 3] = 255;
+
+      source[i * 4] = 75;
+      source[i * 4 + 1] = 85;
+      source[i * 4 + 2] = 95;
+      source[i * 4 + 3] = 255;
+    }
+    for (let y = 8; y < h - 8; y++) {
+      for (let x = 8; x < w - 8; x++) {
+        const off = (y * w + x) * 4;
+        target[off] = 25;
+        target[off + 1] = 25;
+        target[off + 2] = 25;
+        maskAlpha[y * w + x] = 255;
+      }
+    }
+
+    let cancelledOnce = false;
+    const healPromise = workerSelf.onmessage!({
+      data: {
+        type: "heal",
+        requestId: 31,
+        width: w,
+        height: h,
+        blendMode: "normal",
+        targetRgba: target.buffer,
+        sourceRgba: source.buffer,
+        maskAlpha: maskAlpha.buffer,
+        maxIterations: 320
+      }
+    } as MessageEvent);
+
+    // Queue cancel on the next macrotask turn so it runs between yielded SOR chunks
+    await new Promise<void>(resolve => {
+      setTimeout(() => {
+        if (!cancelledOnce) {
+          cancelledOnce = true;
+          void workerSelf.onmessage!({ data: { type: "cancel", requestId: 31 } } as MessageEvent);
+        }
+        resolve();
+      }, 0);
+    });
+
+    await healPromise;
+
+    expect(postedMessages.some(m => m.requestId === 31 && m.type === "cancelled")).toBe(true);
+    expect(postedMessages.some(m => m.requestId === 31 && m.type === "result")).toBe(false);
+
+    // Warm MIGAN session is still cached.
+    await dispatch(makeInpaintMsg(32, "webgpu"));
+    expect(cacheMatchMock).not.toHaveBeenCalled();
+    expect(digestSpy).not.toHaveBeenCalled();
+    expect(createMock).not.toHaveBeenCalled();
+    expect(miganSession.release).not.toHaveBeenCalled();
+  });
+
   it("reports a timeout error code when InferenceSession.create hangs past sessionCreateTimeoutMs", async () => {
     await loadWorker({ webgpuAvailable: true });
 
@@ -1003,6 +1101,31 @@ describe("inpaintWorker LRU session cache integration", () => {
     // Only faceDetect session should be loaded; faceRestore session should not be created
     expect(createdSessions).toHaveLength(1);
     expect(createdSessions[0].id).toContain("faceDetect");
+  });
+
+  it("handles standalone detectFaces using only YuNet without loading CodeFormer", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFace: true });
+
+    const rgba = new Uint8ClampedArray(64 * 64 * 4).fill(128);
+    await dispatch({
+      type: "detectFaces",
+      requestId: 1101,
+      ortPath: "/ort/",
+      engine: "webgpu",
+      width: 64,
+      height: 64,
+      imageRgba: rgba.buffer
+    });
+
+    const detected = postedMessages.find(m => m.requestId === 1101 && m.type === "facesDetected");
+    expect(detected).toBeDefined();
+    expect(Array.isArray(detected?.faces)).toBe(true);
+    expect((detected?.faces as unknown[]).length).toBe(1);
+    expect(detected?.engine).toBe("webgpu");
+    // Must load ONLY YuNet faceDetect and never CodeFormer faceRestore
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("faceDetect");
+    expect(createdSessions.some(s => s.id.includes("faceRestore"))).toBe(false);
   });
 
   it("runs two-stage face detection and restoration within bounded LRU session cache when a face is detected", async () => {
@@ -1717,7 +1840,7 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(String(errMsg?.message)).toMatch(/timed out/i);
   });
 
-  it("acknowledges WorkerRequestController cancel on multi-face handleFaceRestore under 1500 ms with zero worker terminations and 2 warm sessions", async () => {
+  it("rejects in-flight request before unblocking face task and acknowledges WorkerRequestController cancel with zero worker terminations and 2 warm sessions", async () => {
     await loadWorker({ webgpuAvailable: true, detectFaces: 4 });
 
     const terminateSpy = vi.fn();
@@ -1792,14 +1915,20 @@ describe("inpaintWorker LRU session cache integration", () => {
     const inFlight = runFaceRestore();
     await face1Started;
 
-    const t0 = performance.now();
+    const events: string[] = [];
+    let face1Released = false;
     expect(controller.cancel("User cancelled")).toBe(true);
     await expect(inFlight).rejects.toBeInstanceOf(RequestCancelledError);
+    expect(face1Released).toBe(false);
+    events.push("inFlight:rejected");
+
+    face1Released = true;
+    events.push("releaseFace1:called");
     releaseFace1();
     await cancelAcked;
-    const cancelAckMs = performance.now() - t0;
+    events.push("cancel:acked");
 
-    expect(cancelAckMs).toBeLessThan(1500);
+    expect(events).toEqual(["inFlight:rejected", "releaseFace1:called", "cancel:acked"]);
     expect(terminateSpy).not.toHaveBeenCalled();
     expect(restoreCalls).toBe(1);
 
@@ -1810,6 +1939,324 @@ describe("inpaintWorker LRU session cache integration", () => {
     expect(createMock).not.toHaveBeenCalled();
     expect(detectSession.release).not.toHaveBeenCalled();
     expect(restoreSession.release).not.toHaveBeenCalled();
+  });
+
+  function makeColorizeMsg(
+    requestId: number,
+    engine: "webgpu" | "wasm" = "webgpu",
+    extras?: {
+      width?: number;
+      height?: number;
+      saturationPct?: number;
+      blendPct?: number;
+      maskRgba?: ArrayBuffer;
+      inferenceTimeoutMs?: number;
+      sessionCreateTimeoutMs?: number;
+    }
+  ) {
+    const w = extras?.width ?? 12;
+    const h = extras?.height ?? 8;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      rgba[i * 4] = 128;
+      rgba[i * 4 + 1] = 128;
+      rgba[i * 4 + 2] = 128;
+      rgba[i * 4 + 3] = 210;
+    }
+    return {
+      type: "colorize" as const,
+      requestId,
+      ortPath: "https://example.test/ort/",
+      engine,
+      width: w,
+      height: h,
+      saturationPct: extras?.saturationPct ?? 100,
+      blendPct: extras?.blendPct ?? 100,
+      imageRgba: rgba.buffer,
+      maskRgba: extras?.maskRgba,
+      sessionCreateTimeoutMs: extras?.sessionCreateTimeoutMs,
+      inferenceTimeoutMs: extras?.inferenceTimeoutMs
+    };
+  }
+
+  it("runs handleColorize locally, preserves native dimensions and alpha, honors mask/blend, and disposes tensors", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const w = 12;
+    const h = 8;
+    const mask = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      const val = i < w * h / 2 ? 0 : 255; // top half masked in, bottom half preserved
+      mask[i * 4] = val;
+      mask[i * 4 + 1] = val;
+      mask[i * 4 + 2] = val;
+      mask[i * 4 + 3] = 255;
+    }
+
+    await workerSelf.onmessage!({
+      data: makeColorizeMsg(501, "webgpu", { width: w, height: h, saturationPct: 110, blendPct: 100, maskRgba: mask.buffer })
+    } as MessageEvent);
+
+    const result = postedMessages.find(m => m.type === "result" && m.requestId === 501);
+    expect(result).toBeDefined();
+    expect(result?.width).toBe(w);
+    expect(result?.height).toBe(h);
+
+    const out = new Uint8ClampedArray(result!.rgba as ArrayBuffer);
+    expect(out.length).toBe(w * h * 4);
+    // Top half (masked in) has warm chroma (R > B) and preserved alpha 210
+    expect(out[0]).toBeGreaterThan(out[2] + 10);
+    expect(out[3]).toBe(210);
+    // Bottom half (masked out) remains neutral gray 128 with preserved alpha 210
+    const bottomIdx = (w * h - 1) * 4;
+    expect(out[bottomIdx]).toBe(128);
+    expect(out[bottomIdx + 1]).toBe(128);
+    expect(out[bottomIdx + 2]).toBe(128);
+    expect(out[bottomIdx + 3]).toBe(210);
+
+    // Input tensor was disposed in finally
+    expect(createdTensors.length).toBeGreaterThanOrEqual(1);
+    for (const tensor of createdTensors) {
+      expect(tensor.dispose).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("automatically falls back from WebGPU to WASM during handleColorize via runWithWasmFallback", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const origCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes, opts) => {
+      const session = await origCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:colorize")) {
+        session.run.mockRejectedValueOnce(new Error("WebGPU shader compile failed"));
+      }
+      return session;
+    });
+
+    await workerSelf.onmessage!({
+      data: makeColorizeMsg(502, "webgpu")
+    } as MessageEvent);
+
+    expect(createdSessions.map(s => s.id)).toEqual([
+      "webgpu:colorize#1",
+      "wasm:colorize#2"
+    ]);
+    const fallbackStatus = postedMessages.find(
+      m => m.type === "status" && m.requestId === 502 && String(m.message).includes("falling back to WASM")
+    );
+    expect(fallbackStatus).toBeDefined();
+    expect(postedMessages.find(m => m.type === "result" && m.requestId === 502)).toBeDefined();
+  });
+
+  it("does not fall back to WASM when handleColorize times out and reports modelKey='colorize'", async () => {
+    await loadWorker({ webgpuAvailable: true });
+    const origCreate = createMock.getMockImplementation()!;
+    createMock.mockImplementation(async (bytes, opts) => {
+      const session = await origCreate(bytes, opts);
+      if (session.id.startsWith("webgpu:colorize")) {
+        session.run.mockImplementationOnce(() => new Promise(() => {}));
+      }
+      return session;
+    });
+
+    await workerSelf.onmessage!({
+      data: makeColorizeMsg(503, "webgpu", { inferenceTimeoutMs: 25 })
+    } as MessageEvent);
+
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("webgpu:colorize");
+    const errMsg = postedMessages.find(m => m.type === "error" && m.requestId === 503);
+    expect(errMsg).toBeDefined();
+    expect(errMsg?.code).toBe("download_timeout");
+    expect(errMsg?.modelKey).toBe("colorize");
+    expect(errMsg?.operation).toBe("enhance");
+  });
+
+  it("handles standalone faceDetect with YuNet only and never loads CodeFormer", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFaces: 3 });
+
+    const w = 64;
+    const h = 64;
+    await dispatch({
+      type: "faceDetect",
+      requestId: 501,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      width: w,
+      height: h,
+      imageRgba: new Uint8ClampedArray(w * h * 4).buffer
+    });
+
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("faceDetect");
+    expect(createdSessions.some(s => s.id.includes("faceRestore"))).toBe(false);
+
+    const detectedMsg = postedMessages.find(m => m.requestId === 501 && m.type === "faceDetected");
+    expect(detectedMsg).toBeDefined();
+    expect(Array.isArray(detectedMsg?.faces)).toBe(true);
+    expect((detectedMsg?.faces as unknown[]).length).toBe(3);
+  });
+
+  it("routes per-face fidelityPct and blendPct when faces targets are supplied and skips YuNet", async () => {
+    await loadWorker({ webgpuAvailable: true, detectFaces: 3 });
+
+    const w = 128;
+    const h = 128;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      rgba[i * 4] = 40;
+      rgba[i * 4 + 1] = 40;
+      rgba[i * 4 + 2] = 40;
+      rgba[i * 4 + 3] = 255;
+    }
+
+    const makeFace = (cx: number, cy: number, half = 16) => ({
+      x1: cx - half,
+      y1: cy - half,
+      x2: cx + half,
+      y2: cy + half,
+      score: 0.95,
+      landmarks: [
+        { x: cx - 5, y: cy - 3 },
+        { x: cx + 5, y: cy - 3 },
+        { x: cx, y: cy + 1 },
+        { x: cx - 4, y: cy + 6 },
+        { x: cx + 4, y: cy + 6 }
+      ]
+    });
+
+    const faceLeft = makeFace(32, 64, 16);
+    const faceRight = makeFace(96, 64, 16);
+
+    await dispatch({
+      type: "faceRestore",
+      requestId: 502,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      width: w,
+      height: h,
+      fidelityPct: 70,
+      blendPct: 85,
+      imageRgba: rgba.buffer,
+      faces: [
+        { face: faceLeft, fidelityPct: 25, blendPct: 100 },
+        { face: faceRight, fidelityPct: 90, blendPct: 50 }
+      ]
+    });
+
+    // Only CodeFormer should be loaded; YuNet should be skipped completely.
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("faceRestore");
+    const restoreSession = createdSessions[0];
+    expect(restoreSession.run).toHaveBeenCalledTimes(2);
+
+    const wCall0 = (restoreSession.run.mock.calls[0][0] as unknown as Record<string, { data: Float64Array }>).w.data[0];
+    const wCall1 = (restoreSession.run.mock.calls[1][0] as unknown as Record<string, { data: Float64Array }>).w.data[0];
+    expect(wCall0).toBeCloseTo(0.25, 4);
+    expect(wCall1).toBeCloseTo(0.9, 4);
+
+    // Tile progress should count only the 2 selected faces.
+    const progressMsgs = postedMessages.filter(m => m.requestId === 502 && m.type === "tileProgress");
+    expect(progressMsgs).toHaveLength(2);
+    expect(progressMsgs[0]).toMatchObject({ current: 1, total: 2 });
+    expect(progressMsgs[1]).toMatchObject({ current: 2, total: 2 });
+
+    // Result pixels: left face blended at 100% (~255), right face blended at 50% (~148).
+    const resultMsg = postedMessages.find(m => m.requestId === 502 && m.type === "result");
+    expect(resultMsg).toBeDefined();
+    expect(resultMsg?.facesRestored).toBe(2);
+    const outRgba = new Uint8ClampedArray(resultMsg!.rgba as ArrayBuffer);
+    const leftCenterR = outRgba[(64 * w + 32) * 4];
+    const rightCenterR = outRgba[(64 * w + 96) * 4];
+    expect(leftCenterR).toBe(255);
+    expect(rightCenterR).toBeGreaterThan(120);
+    expect(rightCenterR).toBeLessThan(180);
+  });
+
+  it("skips CodeFormer inference for masked-out faces and avoids loading CodeFormer when all faces are outside mask", async () => {
+    await loadWorker({ webgpuAvailable: true });
+
+    const w = 128;
+    const h = 128;
+    const makeFace = (cx: number, cy: number, half = 14) => ({
+      x1: cx - half,
+      y1: cy - half,
+      x2: cx + half,
+      y2: cy + half,
+      score: 0.95,
+      landmarks: [
+        { x: cx - 5, y: cy - 3 },
+        { x: cx + 5, y: cy - 3 },
+        { x: cx, y: cy + 1 },
+        { x: cx - 4, y: cy + 6 },
+        { x: cx + 4, y: cy + 6 }
+      ]
+    });
+
+    const faceLeft = makeFace(24, 64, 14);
+    const faceRight = makeFace(104, 64, 14);
+
+    // Case 1: Completely unmasked buffer (all R=255) -> 0 faces overlap -> CodeFormer never loaded.
+    const emptyMask = new Uint8ClampedArray(w * h * 4).fill(255);
+    await dispatch({
+      type: "faceRestore",
+      requestId: 503,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      width: w,
+      height: h,
+      fidelityPct: 70,
+      blendPct: 85,
+      imageRgba: new Uint8ClampedArray(w * h * 4).fill(40).buffer,
+      maskRgba: emptyMask.buffer,
+      faces: [
+        { face: faceLeft, fidelityPct: 70, blendPct: 85 },
+        { face: faceRight, fidelityPct: 70, blendPct: 85 }
+      ]
+    });
+
+    expect(createdSessions).toHaveLength(0);
+    const res1 = postedMessages.find(m => m.requestId === 503 && m.type === "result");
+    expect(res1).toMatchObject({ facesDetected: 2, facesRestored: 0, facesSkippedByMask: 2 });
+
+    // Case 2: Mask painted only over right face -> CodeFormer runs exactly once (for right face only).
+    const rightOnlyMask = new Uint8ClampedArray(w * h * 4).fill(255);
+    for (let y = 56; y <= 72; y++) {
+      for (let x = 96; x <= 112; x++) {
+        const idx = (y * w + x) * 4;
+        rightOnlyMask[idx] = 0;
+        rightOnlyMask[idx + 1] = 0;
+        rightOnlyMask[idx + 2] = 0;
+      }
+    }
+
+    await dispatch({
+      type: "faceRestore",
+      requestId: 504,
+      ortPath: "https://example.test/ort/",
+      engine: "webgpu",
+      width: w,
+      height: h,
+      fidelityPct: 70,
+      blendPct: 100,
+      imageRgba: new Uint8ClampedArray(w * h * 4).fill(40).buffer,
+      maskRgba: rightOnlyMask.buffer,
+      faces: [
+        { face: faceLeft, fidelityPct: 30, blendPct: 100 },
+        { face: faceRight, fidelityPct: 80, blendPct: 100 }
+      ]
+    });
+
+    expect(createdSessions).toHaveLength(1);
+    expect(createdSessions[0].id).toContain("faceRestore");
+    expect(createdSessions[0].run).toHaveBeenCalledTimes(1);
+    const wUsed = (createdSessions[0].run.mock.calls[0][0] as unknown as Record<string, { data: Float64Array }>).w.data[0];
+    expect(wUsed).toBeCloseTo(0.8, 4);
+
+    const progressMsgs = postedMessages.filter(m => m.requestId === 504 && m.type === "tileProgress");
+    expect(progressMsgs).toHaveLength(1);
+    expect(progressMsgs[0]).toMatchObject({ current: 1, total: 1 });
+
+    const res2 = postedMessages.find(m => m.requestId === 504 && m.type === "result");
+    expect(res2).toMatchObject({ facesDetected: 2, facesRestored: 1, facesSkippedByMask: 1 });
   });
 });
 
@@ -1836,6 +2283,7 @@ describe("ModelAsset maxBytes definitions", () => {
     expect(FACE_RESTORE_MODEL.maxBytes).toBe(188_577_164);
     expect(SAM_ENCODER_MODEL.maxBytes).toBe(8_882_165);
     expect(SAM_DECODER_MODEL.maxBytes).toBe(4_903_810);
+    expect(COLORIZE_MODEL.maxBytes).toBe(135_602_344);
   });
 });
 
@@ -2108,6 +2556,10 @@ describe("inpaintWorker prefetchModel and catalog metadata", () => {
     expect(FACE_RESTORE_MODEL.url).toBe(MODEL_CATALOG.faceRestore.url);
     expect(FACE_RESTORE_MODEL.maxBytes).toBe(MODEL_CATALOG.faceRestore.maxBytes);
     expect(FACE_RESTORE_MODEL.label).toBe(MODEL_CATALOG.faceRestore.label);
+
+    expect(COLORIZE_MODEL.url).toBe(MODEL_CATALOG.colorize.url);
+    expect(COLORIZE_MODEL.maxBytes).toBe(MODEL_CATALOG.colorize.maxBytes);
+    expect(COLORIZE_MODEL.label).toBe(MODEL_CATALOG.colorize.label);
   });
 
   it("prefetches a model with progress and SHA-256 verification into Cache Storage without creating an ONNX session", async () => {

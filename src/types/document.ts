@@ -1,3 +1,4 @@
+import type { ExtractedMetadata } from "../utils/imageMetadata";
 import type { Rect } from "../utils/maskRoi";
 
 export interface Point {
@@ -23,12 +24,16 @@ export type EditOperation =
   | { id: string; kind: "restore"; label: string; regions: number }
   | { id: string; kind: "retouch"; label: string; tool: "clone" | "heal" }
   | { id: string; kind: "enhance"; label: string; scale: number }
-  | { id: string; kind: "cutout"; label: string };
+  | { id: string; kind: "cutout"; label: string }
+  | { id: string; kind: "annotate"; label: string; count: number }
+  | { id: string; kind: "redact"; label: string; count: number; mode: "pixelate" | "blur" | "blackout" };
 
 export type WorkspaceTab = "restore" | "edit" | "expand" | "enhance" | "cutout" | "batch";
 
 export const SESSION_SCHEMA_VERSION = 1;
 export const MAX_SOURCE_PIXELS = 64_000_000;
+export const MAX_MASK_COMMANDS = 100;
+export const MAX_EDIT_STATES = 15;
 
 export interface ImageDocument {
   id: string;
@@ -38,6 +43,7 @@ export interface ImageDocument {
     width: number;
     height: number;
     format: string;
+    metadata?: ExtractedMetadata;
   };
   working: {
     width: number;
@@ -75,6 +81,7 @@ export interface PersistedSession {
       width: number;
       height: number;
       format: string;
+      metadata?: ExtractedMetadata;
     };
     working: ImageDocument["working"];
     operations: EditOperation[];

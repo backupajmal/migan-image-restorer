@@ -12,9 +12,17 @@ import {
   type BatchWatermarkLayout,
   type BatchWatermarkPosition
 } from "./batchRunner";
-import { sanitizeAdjustments } from "./colorPresets";
+import {
+  encodeEmbeddedLutPayloads,
+  ingestEmbeddedLutPayloads,
+  sanitizeAdjustments
+} from "./colorPresets";
+import { DEFAULT_CUTOUT_OUTLINE, DEFAULT_CUTOUT_TRIM } from "./cutout";
 import { type ExportFormat } from "./exportImage";
+import { DEFAULT_METADATA_POLICY, type MetadataPolicy } from "./imageMetadata";
 import { DEFAULT_ADJUSTMENTS, type ResizeMode } from "./imageOps";
+import { type EmbeddedLutPayload } from "./lut3d";
+import { ensureLutHydrated, type LutStorageOptions } from "./lutStorage";
 
 export const ACTIVE_RECIPE_STORAGE_KEY = "kroma:batch:active-recipe:v1";
 export const USER_PRESETS_STORAGE_KEY = "kroma:batch:user-presets:v1";
@@ -33,7 +41,13 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
     builtIn: true,
     recipe: {
       ...DEFAULT_BATCH_RECIPE,
-      cutout: { enabled: true, threshold: 50, feather: 1.5 },
+      cutout: {
+        enabled: true,
+        threshold: 50,
+        feather: 1.5,
+        outline: { ...DEFAULT_CUTOUT_OUTLINE },
+        trimToSubject: { ...DEFAULT_CUTOUT_TRIM }
+      },
       color: { enabled: false, adjustments: { ...DEFAULT_ADJUSTMENTS } },
       enhancement: {
         enabled: false,
@@ -47,7 +61,8 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
         targetKb: "",
         suffix: "-cutout",
         bgMode: "custom",
-        customBg: "#f4f4f5"
+        customBg: "#f4f4f5",
+        metadataPolicy: DEFAULT_METADATA_POLICY
       }
     }
   },
@@ -85,7 +100,8 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
         targetKb: "",
         suffix: "-social",
         bgMode: "transparent",
-        customBg: "#ffffff"
+        customBg: "#ffffff",
+        metadataPolicy: DEFAULT_METADATA_POLICY
       }
     }
   },
@@ -109,7 +125,8 @@ export const BUILTIN_BATCH_PRESETS: BatchPreset[] = [
         targetKb: "500",
         suffix: "-web",
         bgMode: "transparent",
-        customBg: "#ffffff"
+        customBg: "#ffffff",
+        metadataPolicy: DEFAULT_METADATA_POLICY
       }
     }
   }
@@ -121,12 +138,14 @@ const VALID_ENHANCE_MODES = new Set<BatchEnhanceMode>([
   "sharpen",
   "sharpen_grain",
   "denoise",
-  "face_restore"
+  "face_restore",
+  "colorize"
 ]);
 const VALID_RESIZE_MODES = new Set<ResizeMode>(["fit", "fill", "stretch"]);
 const VALID_ROTATE_DEGS = new Set<BatchRotateDeg>([0, 90, 180, 270]);
 const VALID_EXPORT_FORMATS = new Set<ExportFormat>(["image/png", "image/jpeg", "image/webp"]);
 const VALID_BG_MODES = new Set<BatchBgMode>(["transparent", "white", "black", "custom"]);
+const VALID_METADATA_POLICIES = new Set<MetadataPolicy>(["strip_gps", "preserve_all", "strip_all"]);
 const VALID_WATERMARK_KINDS = new Set<BatchWatermarkKind>(["text", "logo"]);
 const VALID_WATERMARK_LAYOUTS = new Set<BatchWatermarkLayout>(["single", "tiled"]);
 const VALID_WATERMARK_POSITIONS = new Set<BatchWatermarkPosition>([
@@ -180,7 +199,8 @@ function sanitizeEnhanceSteps(enhRaw: Record<string, unknown>): BatchEnhanceStep
         detailAmount: clampNumber(entry.detailAmount, 0, 100, defaultStep.detailAmount),
         grainAmount: clampNumber(entry.grainAmount, 0, 100, defaultStep.grainAmount),
         blendAmount: clampNumber(entry.blendAmount, 0, 100, defaultStep.blendAmount),
-        fidelityAmount: clampNumber(entry.fidelityAmount, 0, 100, defaultStep.fidelityAmount)
+        fidelityAmount: clampNumber(entry.fidelityAmount, 0, 100, defaultStep.fidelityAmount),
+        saturationAmount: clampNumber(entry.saturationAmount, 0, 150, defaultStep.saturationAmount)
       });
     }
     return result;
@@ -198,16 +218,22 @@ function sanitizeEnhanceSteps(enhRaw: Record<string, unknown>): BatchEnhanceStep
       detailAmount: clampNumber(enhRaw.detailAmount, 0, 100, defaultStep.detailAmount),
       grainAmount: clampNumber(enhRaw.grainAmount, 0, 100, defaultStep.grainAmount),
       blendAmount: clampNumber(enhRaw.blendAmount, 0, 100, defaultStep.blendAmount),
-      fidelityAmount: clampNumber(enhRaw.fidelityAmount, 0, 100, defaultStep.fidelityAmount)
+      fidelityAmount: clampNumber(enhRaw.fidelityAmount, 0, 100, defaultStep.fidelityAmount),
+      saturationAmount: clampNumber(enhRaw.saturationAmount, 0, 150, defaultStep.saturationAmount)
     }
   ];
 }
 
+let lastValidatedLogoDataUrl: string | null = null;
+
 function sanitizeLogoDataUrl(value: unknown): string {
-  if (typeof value !== "string") return "";
+  if (typeof value !== "string" || value.length === 0) return "";
+  if (value === lastValidatedLogoDataUrl) return value;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > BATCH_WATERMARK_LOGO_MAX_BYTES) return "";
+  if (trimmed === lastValidatedLogoDataUrl) return trimmed;
   if (!VALID_LOGO_DATA_URL_PREFIX.test(trimmed)) return "";
+  lastValidatedLogoDataUrl = trimmed;
   return trimmed;
 }
 /**
@@ -255,6 +281,10 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
     ? (expRaw.bgMode as BatchBgMode)
     : DEFAULT_BATCH_RECIPE.export.bgMode;
 
+  const metadataPolicy = VALID_METADATA_POLICIES.has(expRaw.metadataPolicy as MetadataPolicy)
+    ? (expRaw.metadataPolicy as MetadataPolicy)
+    : DEFAULT_BATCH_RECIPE.export.metadataPolicy;
+
   const rawStroke = asString(wmRaw.strokeColor, DEFAULT_BATCH_RECIPE.watermark.strokeColor, 16);
   const strokeColor =
     rawStroke === "none"
@@ -264,11 +294,33 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
   const rawTargetKb = asString(expRaw.targetKb, DEFAULT_BATCH_RECIPE.export.targetKb, 10).trim();
   const targetKb = rawTargetKb === "" || /^\d+$/.test(rawTargetKb) ? rawTargetKb : "";
 
+  const cutoutOutlineRaw = isRecord(cutoutRaw.outline) ? cutoutRaw.outline : {};
+  const cutoutTrimRaw = isRecord(cutoutRaw.trimToSubject) ? cutoutRaw.trimToSubject : {};
+
   return {
     cutout: {
       enabled: asBool(cutoutRaw.enabled, DEFAULT_BATCH_RECIPE.cutout.enabled),
       threshold: clampNumber(cutoutRaw.threshold, 0, 100, DEFAULT_BATCH_RECIPE.cutout.threshold),
-      feather: clampNumber(cutoutRaw.feather, 0, 20, DEFAULT_BATCH_RECIPE.cutout.feather)
+      feather: clampNumber(cutoutRaw.feather, 0, 20, DEFAULT_BATCH_RECIPE.cutout.feather),
+      outline: {
+        enabled: asBool(cutoutOutlineRaw.enabled, DEFAULT_CUTOUT_OUTLINE.enabled),
+        width: Math.round(clampNumber(cutoutOutlineRaw.width, 0, 64, DEFAULT_CUTOUT_OUTLINE.width)),
+        color: normalizeHexColor(
+          asString(cutoutOutlineRaw.color, DEFAULT_CUTOUT_OUTLINE.color, 16),
+          DEFAULT_CUTOUT_OUTLINE.color
+        ),
+        opacity: Math.round(clampNumber(cutoutOutlineRaw.opacity, 0, 100, DEFAULT_CUTOUT_OUTLINE.opacity))
+      },
+      trimToSubject: {
+        enabled: asBool(cutoutTrimRaw.enabled, DEFAULT_CUTOUT_TRIM.enabled),
+        padding: Math.round(clampNumber(cutoutTrimRaw.padding, 0, 256, DEFAULT_CUTOUT_TRIM.padding))
+      },
+      ...(cutoutRaw.shiftEdge !== undefined
+        ? { shiftEdge: clampNumber(cutoutRaw.shiftEdge, -10, 10, 0) }
+        : {}),
+      ...(cutoutRaw.decontaminate !== undefined
+        ? { decontaminate: clampNumber(cutoutRaw.decontaminate, 0, 100, 0) }
+        : {})
     },
     enhancement: {
       enabled: asBool(enhRaw.enabled, DEFAULT_BATCH_RECIPE.enhancement.enabled),
@@ -316,7 +368,8 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
       customBg: normalizeHexColor(
         asString(expRaw.customBg, DEFAULT_BATCH_RECIPE.export.customBg, 16),
         DEFAULT_BATCH_RECIPE.export.customBg
-      )
+      ),
+      metadataPolicy
     }
   };
 }
@@ -342,6 +395,109 @@ export function loadActiveBatchRecipe(storage: Storage | null = getDefaultStorag
   } catch {
     return sanitizeBatchRecipe(DEFAULT_BATCH_RECIPE);
   }
+}
+
+export const ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS = 250;
+
+export interface ActiveBatchRecipePersister {
+  schedule: (recipe: BatchRecipe) => void;
+  flush: () => void;
+  saveNow: (recipe: BatchRecipe) => void;
+  cancel: () => void;
+  hasPending: () => boolean;
+}
+
+export function createActiveBatchRecipePersister(options?: {
+  delayMs?: number;
+  storage?: Storage | null;
+}): ActiveBatchRecipePersister {
+  const delayMs = options?.delayMs ?? ACTIVE_RECIPE_PERSIST_DEBOUNCE_MS;
+  const hasExplicitStorage = options !== undefined && "storage" in options;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let pendingRecipe: BatchRecipe | null = null;
+
+  const persist = (recipe: BatchRecipe) => {
+    if (hasExplicitStorage) {
+      saveActiveBatchRecipe(recipe, options?.storage ?? null);
+    } else {
+      saveActiveBatchRecipe(recipe);
+    }
+  };
+
+  const cancel = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    pendingRecipe = null;
+  };
+
+  const flush = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    if (pendingRecipe === null) return;
+    const recipeToSave = pendingRecipe;
+    pendingRecipe = null;
+    persist(recipeToSave);
+  };
+
+  const schedule = (recipe: BatchRecipe) => {
+    pendingRecipe = recipe;
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+    timerId = setTimeout(() => {
+      timerId = null;
+      if (pendingRecipe === null) return;
+      const recipeToSave = pendingRecipe;
+      pendingRecipe = null;
+      persist(recipeToSave);
+    }, delayMs);
+  };
+
+  const saveNow = (recipe: BatchRecipe) => {
+    cancel();
+    persist(recipe);
+  };
+
+  return {
+    schedule,
+    flush,
+    saveNow,
+    cancel,
+    hasPending: () => pendingRecipe !== null
+  };
+}
+
+export function attachActiveBatchRecipeFlushListeners(
+  persister: Pick<ActiveBatchRecipePersister, "flush">,
+  targetWindow: Pick<Window, "addEventListener" | "removeEventListener"> | null =
+    typeof window !== "undefined" ? window : null,
+  targetDocument:
+    | (Pick<Document, "addEventListener" | "removeEventListener"> & {
+        readonly visibilityState: DocumentVisibilityState;
+      })
+    | null = typeof document !== "undefined" ? document : null
+): () => void {
+  const onPageHide = () => {
+    persister.flush();
+  };
+  const onVisibilityChange = () => {
+    if (targetDocument?.visibilityState === "hidden") {
+      persister.flush();
+    }
+  };
+
+  targetWindow?.addEventListener("pagehide", onPageHide);
+  targetDocument?.addEventListener("visibilitychange", onVisibilityChange);
+
+  return () => {
+    targetWindow?.removeEventListener("pagehide", onPageHide);
+    targetDocument?.removeEventListener("visibilitychange", onVisibilityChange);
+    persister.flush();
+  };
 }
 
 export function saveActiveBatchRecipe(
@@ -447,4 +603,84 @@ export function deleteUserBatchPreset(
   const next = existing.filter(p => p.id !== id);
   saveUserBatchPresets(next, storage);
   return next;
+}
+
+export const BATCH_RECIPE_BUNDLE_KIND = "kroma-batch-recipe-bundle" as const;
+export const BATCH_RECIPE_BUNDLE_VERSION = 1 as const;
+
+export interface BatchRecipeBundle {
+  kind: typeof BATCH_RECIPE_BUNDLE_KIND;
+  version: typeof BATCH_RECIPE_BUNDLE_VERSION;
+  exportedAt: string;
+  name: string;
+  recipe: BatchRecipe;
+  luts: EmbeddedLutPayload[];
+}
+
+export async function exportBatchRecipeBundle(
+  name: string,
+  recipe: BatchRecipe,
+  options?: LutStorageOptions
+): Promise<BatchRecipeBundle> {
+  const sanitized = sanitizeBatchRecipe(recipe);
+  const lutId = sanitized.color.adjustments.lut?.id;
+  const luts = await encodeEmbeddedLutPayloads(lutId ? [lutId] : [], options);
+  return {
+    kind: BATCH_RECIPE_BUNDLE_KIND,
+    version: BATCH_RECIPE_BUNDLE_VERSION,
+    exportedAt: new Date().toISOString(),
+    name: name.trim().slice(0, 60) || "Batch Recipe",
+    recipe: sanitized,
+    luts
+  };
+}
+
+export async function importBatchRecipeBundle(
+  rawInput: string | unknown,
+  options?: LutStorageOptions
+): Promise<{
+  name: string;
+  recipe: BatchRecipe;
+  importedLutCount: number;
+  missingLutIds: string[];
+}> {
+  let parsed: unknown = rawInput;
+  if (typeof rawInput === "string") {
+    try {
+      parsed = JSON.parse(rawInput);
+    } catch {
+      throw new Error("Invalid JSON file. Could not parse batch recipe bundle.");
+    }
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Invalid batch recipe bundle format.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.kind !== BATCH_RECIPE_BUNDLE_KIND || obj.version !== BATCH_RECIPE_BUNDLE_VERSION) {
+    throw new Error("Unsupported recipe bundle format. Expected a Kroma Studio batch recipe bundle.");
+  }
+  if (!obj.recipe || typeof obj.recipe !== "object") {
+    throw new Error("Batch recipe bundle is missing recipe data.");
+  }
+
+  const importedLutCount = await ingestEmbeddedLutPayloads(obj.luts, options);
+  const recipe = sanitizeBatchRecipe(obj.recipe);
+  const name =
+    typeof obj.name === "string" && obj.name.trim()
+      ? obj.name.trim().slice(0, 60)
+      : "Imported Recipe";
+
+  const missingLutIds: string[] = [];
+  const lutId = recipe.color.adjustments.lut?.id;
+  if (lutId) {
+    const found = await ensureLutHydrated(lutId, options);
+    if (!found) missingLutIds.push(lutId);
+  }
+
+  return {
+    name,
+    recipe,
+    importedLutCount,
+    missingLutIds
+  };
 }
