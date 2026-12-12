@@ -84,6 +84,7 @@ import {
   type BatchRecipe,
   type BatchRunSummary
 } from "./utils/batchRunner";
+import { drawComparisonCanvas } from "./utils/comparisonCanvas";
 import {
   computeBrushCursorDiameter,
   isBrushCursorClamped,
@@ -423,14 +424,6 @@ function hasActiveTextSelection(): boolean {
 function isDefaultAdj(a: AdjustmentValues): boolean {
   return isDefaultAdjustments(a);
 }
-function canvasToObjectUrl(canvas: HTMLCanvasElement): Promise<string> {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(blob => {
-      if (!blob) reject(new Error("Failed to encode preview blob."));
-      else resolve(URL.createObjectURL(blob));
-    }, "image/png");
-  });
-}
 
 function drawRetouchOverlay(
   ctx: CanvasRenderingContext2D,
@@ -535,9 +528,12 @@ export default function App() {
     pointerType: "mouse"
   });
   const syncBrushCursorRef = useRef<() => void>(() => {});
-  const compareAfterImgRef = useRef<HTMLImageElement>(null);
-  const sideAfterImgRef = useRef<HTMLImageElement>(null);
-  const holdingOriginalImgRef = useRef<HTMLImageElement>(null);
+  const redrawComparisonCanvasesRef = useRef<() => void>(() => {});
+  const compareBeforeCanvasRef = useRef<HTMLCanvasElement>(null);
+  const compareAfterCanvasRef = useRef<HTMLCanvasElement>(null);
+  const sideBeforeCanvasRef = useRef<HTMLCanvasElement>(null);
+  const sideAfterCanvasRef = useRef<HTMLCanvasElement>(null);
+  const holdingOriginalCanvasRef = useRef<HTMLCanvasElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const kromaFileRef = useRef<HTMLInputElement>(null);
   const batchFileRef = useRef<HTMLInputElement>(null);
@@ -557,7 +553,6 @@ export default function App() {
   const batchIdRef = useRef<number>(0);
   const batchAbortRef = useRef<AbortController | null>(null);
   const batchItemsRef = useRef<BatchQueueItem[]>([]);
-  const previewUrlsRef = useRef<{ before: string; after: string }>({ before: "", after: "" });
 
   const docRef = useRef<ImageDocument | null>(null);
   const docStatesRef = useRef<
@@ -590,6 +585,7 @@ export default function App() {
     preSeedBounds: Rect | null;
     lastAppliedRect: Rect;
   } | null>(null);
+  const beforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const resultCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const resultBlobCacheRef = useRef(createVersionedCanvasBlobCache());
   const maskBoundsRef = useRef<Rect | null>(null);
@@ -1062,8 +1058,7 @@ export default function App() {
   } | null>(null);
   const [compareLayout, setCompareLayout] = useState<CompareLayout>("slider");
   const [holdingOriginal, setHoldingOriginal] = useState(false);
-  const [beforeUrl, setBeforeUrl] = useState("");
-  const [afterUrl, setAfterUrl] = useState("");
+  const [compareRevision, setCompareRevision] = useState(0);
   const [split, setSplit] = useState(50);
 
   const [zoom, setZoom] = useState(1);
@@ -1139,12 +1134,6 @@ export default function App() {
     cutoutActiveStrokeRef.current = [];
     syncHistoryFlags();
   }, [syncHistoryFlags]);
-
-  const revokePreviewUrls = useCallback(() => {
-    if (previewUrlsRef.current.before) URL.revokeObjectURL(previewUrlsRef.current.before);
-    if (previewUrlsRef.current.after) URL.revokeObjectURL(previewUrlsRef.current.after);
-    previewUrlsRef.current = { before: "", after: "" };
-  }, []);
 
   const cancelPreviewFrame = useCallback(() => {
     if (previewRafRef.current !== null) {
@@ -2152,7 +2141,9 @@ export default function App() {
           invalidateSourceImageCache();
         }
         if (!preserveResult) {
+          beforeCanvasRef.current = null;
           setResultCanvas(null);
+          setCompareRevision(0);
         }
       }
     },
@@ -2382,29 +2373,18 @@ export default function App() {
       cancelAnimationFrame(cutoutRafRef.current);
       cutoutRafRef.current = null;
     }
-    let cancelled = false;
     cutoutRafRef.current = requestAnimationFrame(() => {
       cutoutRafRef.current = null;
       renderCutoutPreview(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
       if (showResult) {
         const fullRes = materializeFullResCutout(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
         if (fullRes) {
-          canvasToObjectUrl(fullRes)
-            .then(url => {
-              if (cancelled) {
-                URL.revokeObjectURL(url);
-                return;
-              }
-              if (previewUrlsRef.current.after) URL.revokeObjectURL(previewUrlsRef.current.after);
-              previewUrlsRef.current.after = url;
-              setAfterUrl(url);
-            })
-            .catch(() => {});
+          resultCanvasRef.current = fullRes;
+          setCompareRevision(r => r + 1);
         }
       }
     });
     return () => {
-      cancelled = true;
       if (cutoutRafRef.current !== null) {
         cancelAnimationFrame(cutoutRafRef.current);
         cutoutRafRef.current = null;
@@ -2546,13 +2526,14 @@ export default function App() {
       requestControllerRef.current?.dispose();
       requestControllerRef.current = null;
       maskWorkerRef.current?.terminate();
-      revokePreviewUrls();
+      beforeCanvasRef.current = null;
+      resultCanvasRef.current = null;
       for (const item of batchItemsRef.current) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.outputThumbnailUrl) URL.revokeObjectURL(item.outputThumbnailUrl);
       }
     };
-  }, [disposeCutoutPreviewContext, disposePreviewContext, revokePreviewUrls]);
+  }, [disposeCutoutPreviewContext, disposePreviewContext]);
 
   useEffect(() => {
     if (!showResult || showExport || Boolean(pendingSwitch)) {
@@ -3083,10 +3064,9 @@ export default function App() {
       requestControllerRef.current?.cancel("Opened a new image.");
       disposePreviewContext();
       disposeCutoutPreviewContext();
-      revokePreviewUrls();
-      setBeforeUrl("");
-      setAfterUrl("");
+      beforeCanvasRef.current = null;
       setResultCanvas(null);
+      setCompareRevision(0);
 
       const docCanvas = document.createElement("canvas");
       docCanvas.width = img.naturalWidth;
@@ -3254,10 +3234,9 @@ export default function App() {
     cancelEpochRef.current += 1;
     requestControllerRef.current?.cancel("Loaded saved project.");
     disposePreviewContext();
-    revokePreviewUrls();
-    setBeforeUrl("");
-    setAfterUrl("");
+    beforeCanvasRef.current = null;
     setResultCanvas(null);
+    setCompareRevision(0);
     showResultRef.current = false;
     setShowResult(false);
 
@@ -3331,14 +3310,8 @@ export default function App() {
     if (decoded.result && session.result) {
       setResultCanvas(decoded.result, session.result.blob);
       if (session.result.showResult && imageCanvas.current) {
-        const [bUrl, aUrl] = await Promise.all([
-          canvasToObjectUrl(imageCanvas.current),
-          canvasToObjectUrl(decoded.result)
-        ]);
-        revokePreviewUrls();
-        previewUrlsRef.current = { before: bUrl, after: aUrl };
-        setBeforeUrl(bUrl);
-        setAfterUrl(aUrl);
+        beforeCanvasRef.current = imageCanvas.current;
+        setCompareRevision(r => r + 1);
         setDimensions(`${decoded.result.width.toLocaleString()} × ${decoded.result.height.toLocaleString()}`);
         setSplit(50);
         showResultRef.current = true;
@@ -5024,11 +4997,43 @@ export default function App() {
     syncBrushCursor();
   }, [syncBrushCursor, zoom, pan, dimensions]);
 
+  const redrawComparisonCanvases = useCallback(() => {
+    if (!showResult || compareRevision <= 0) return;
+    const beforeSrc = beforeCanvasRef.current;
+    const afterSrc = resultCanvasRef.current;
+    if (!beforeSrc || !afterSrc) return;
+    const stage = stageRef.current;
+    const stageW = stage?.clientWidth ?? 0;
+    const stageH = stage?.clientHeight ?? 0;
+    const dpr = window.devicePixelRatio || 1;
+    const activeZoom = zoomRef.current;
+
+    if (compareLayout === "slider") {
+      drawComparisonCanvas(beforeSrc, compareBeforeCanvasRef.current, stageW, stageH, dpr, activeZoom);
+      drawComparisonCanvas(afterSrc, compareAfterCanvasRef.current, stageW, stageH, dpr, activeZoom);
+    } else if (compareLayout === "side") {
+      if (holdingOriginal) {
+        drawComparisonCanvas(beforeSrc, holdingOriginalCanvasRef.current, stageW, stageH, dpr, activeZoom);
+      } else {
+        const halfW = stageW > 10 ? (stageW - 10) / 2 : stageW;
+        drawComparisonCanvas(beforeSrc, sideBeforeCanvasRef.current, halfW, stageH, dpr, activeZoom);
+        drawComparisonCanvas(afterSrc, sideAfterCanvasRef.current, halfW, stageH, dpr, activeZoom);
+      }
+    }
+  }, [showResult, compareRevision, compareLayout, holdingOriginal]);
+
+  redrawComparisonCanvasesRef.current = redrawComparisonCanvases;
+
+  useLayoutEffect(() => {
+    redrawComparisonCanvases();
+  }, [redrawComparisonCanvases, zoom]);
+
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
       syncBrushCursorRef.current();
+      redrawComparisonCanvasesRef.current();
     });
     observer.observe(stage);
     return () => observer.disconnect();
@@ -7174,7 +7179,9 @@ export default function App() {
       setShowResult(false);
       setComparisonSource(null);
       setHoldingOriginal(false);
+      beforeCanvasRef.current = null;
       setResultCanvas(null);
+      setCompareRevision(0);
       const base = imageCanvas.current;
       if (base && base.width > 0 && base.height > 0) {
         setDimensions(`${base.width.toLocaleString()} × ${base.height.toLocaleString()}`);
@@ -8677,7 +8684,7 @@ export default function App() {
     setUserBatchPresets(userPresets);
     setActiveBatchPresetId(preset.id);
     setBatchRecipe(preset.recipe);
-    saveActiveBatchRecipe(preset.recipe);
+    activeBatchRecipePersisterRef.current?.saveNow(preset.recipe);
     const missingNote =
       result.missingLutIds.length > 0
         ? " (referenced 3D LUT missing — re-attach in Color & Tone card)"
@@ -9047,18 +9054,15 @@ export default function App() {
     }
   }
 
-  async function showComparison(
+  function showComparison(
     beforeCanvas: HTMLCanvasElement,
     afterCanvas: HTMLCanvasElement,
     doneMsg: string,
     source: ComparisonSource = null
   ) {
-    const [bUrl, aUrl] = await Promise.all([canvasToObjectUrl(beforeCanvas), canvasToObjectUrl(afterCanvas)]);
-    revokePreviewUrls();
-    previewUrlsRef.current = { before: bUrl, after: aUrl };
+    beforeCanvasRef.current = beforeCanvas;
     setResultCanvas(afterCanvas);
-    setBeforeUrl(bUrl);
-    setAfterUrl(aUrl);
+    setCompareRevision(r => r + 1);
     setDimensions(`${afterCanvas.width.toLocaleString()} × ${afterCanvas.height.toLocaleString()}`);
     setSplit(50);
     showResultRef.current = true;
@@ -9207,7 +9211,7 @@ export default function App() {
         setInferenceError(null);
         setModelCacheRefreshToken(t => t + 1);
         const cmpSrc: ComparisonSource = workspaceRef.current === "expand" ? "expand" : "restore";
-        await showComparison(
+        showComparison(
           image,
           outCanvas,
           `Restored ${clusters.length} region${clusters.length > 1 ? "s" : ""}. Compare or commit result.`,
@@ -9348,7 +9352,7 @@ export default function App() {
           outCanvas.height = res.height;
           outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
           setInferenceError(null);
-          await showComparison(
+          showComparison(
             source,
             outCanvas,
             `${mode === "sharpen" ? "Sharpen" : "Sharpen + Grain"} applied (CPU filter). Compare or commit result.`,
@@ -9491,7 +9495,7 @@ export default function App() {
               : mode === "denoise"
               ? "AI Denoise (1x) complete. Compare or commit result."
               : `Restored ${restoredCount} ${restoredCount === 1 ? "face" : "faces"} (1x). Compare or commit result.`;
-          await showComparison(source, outCanvas, doneMsg, "enhance");
+          showComparison(source, outCanvas, doneMsg, "enhance");
         }
       );
       return;
@@ -9529,7 +9533,7 @@ export default function App() {
         outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
         setInferenceError(null);
         setModelCacheRefreshToken(t => t + 1);
-        await showComparison(source, outCanvas, "AI upscale complete. Compare or export.", "enhance");
+        showComparison(source, outCanvas, "AI upscale complete. Compare or export.", "enhance");
       }
     );
   }
@@ -9656,11 +9660,11 @@ export default function App() {
     }
   }
 
-  async function compareCutout() {
+  function compareCutout() {
     if (!cutoutSourceCanvasRef.current || busy) return;
     const fullRes = materializeFullResCutout(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
     if (!fullRes) return;
-    await showComparison(
+    showComparison(
       cutoutSourceCanvasRef.current,
       fullRes,
       "Comparing original vs cutout. Drag divider or commit result.",
@@ -9812,7 +9816,9 @@ export default function App() {
         ? cutoutPreviewCanvasRef.current
         : resultCanvasRef.current;
     if (!res) return;
+    beforeCanvasRef.current = null;
     setResultCanvas(null);
+    setCompareRevision(0);
     setExpandLeft(0);
     setExpandRight(0);
     setExpandTop(0);
@@ -9833,15 +9839,15 @@ export default function App() {
 
   function zoomToActualPixels() {
     if (showResult) {
-      const preferredImg = compareLayout === "side" ? sideAfterImgRef.current : compareAfterImgRef.current;
-      const preferredRect = preferredImg?.getBoundingClientRect();
-      const targetImg =
-        preferredImg && preferredRect && preferredRect.width > 0
-          ? preferredImg
-          : holdingOriginalImgRef.current;
-      if (!targetImg) return;
-      const rect = targetImg.getBoundingClientRect();
-      const intrinsicWidth = resultCanvasRef.current?.width || targetImg.naturalWidth;
+      const preferredCanvas = compareLayout === "side" ? sideAfterCanvasRef.current : compareAfterCanvasRef.current;
+      const preferredRect = preferredCanvas?.getBoundingClientRect();
+      const targetCanvas =
+        preferredCanvas && preferredRect && preferredRect.width > 0
+          ? preferredCanvas
+          : holdingOriginalCanvasRef.current;
+      if (!targetCanvas) return;
+      const rect = targetCanvas.getBoundingClientRect();
+      const intrinsicWidth = resultCanvasRef.current?.width || targetCanvas.width;
       if (rect.width <= 0 || intrinsicWidth <= 0) return;
       setZoom(z => computeActualPixelsZoom(z, rect.width, intrinsicWidth));
       setPan({ x: 0, y: 0 });
@@ -11048,7 +11054,7 @@ export default function App() {
                       </div>
                     );
                   })()}
-                  {showResult && beforeUrl && afterUrl && compareLayout === "slider" && (
+                  {showResult && compareRevision > 0 && compareLayout === "slider" && (
                     <div
                       className={`compare-box ${holdingOriginal ? "holding-original" : ""}`}
                       onPointerDown={e => {
@@ -11063,19 +11069,18 @@ export default function App() {
                       onPointerCancel={() => { slidingRef.current = false; }}
                       onLostPointerCapture={() => { slidingRef.current = false; }}
                     >
-                      <img
+                      <canvas
+                        ref={compareBeforeCanvasRef}
                         className="result-image"
-                        src={beforeUrl}
-                        alt="Original"
-                        draggable={false}
+                        role="img"
+                        aria-label="Original"
                         style={{ clipPath: holdingOriginal ? "none" : `inset(0 ${100 - split}% 0 0)` }}
                       />
-                      <img
-                        ref={compareAfterImgRef}
+                      <canvas
+                        ref={compareAfterCanvasRef}
                         className="result-image compare-after"
-                        src={afterUrl}
-                        alt="Processed"
-                        draggable={false}
+                        role="img"
+                        aria-label="Processed"
                         style={{
                           clipPath: `inset(0 0 0 ${split}%)`,
                           opacity: holdingOriginal ? 0 : 1
@@ -11090,15 +11095,15 @@ export default function App() {
                       {!holdingOriginal && <span className="compare-tag right">AFTER</span>}
                     </div>
                   )}
-                  {showResult && beforeUrl && afterUrl && compareLayout === "side" && (
+                  {showResult && compareRevision > 0 && compareLayout === "side" && (
                     <>
                       <div className="side-by-side" style={{ display: holdingOriginal ? "none" : undefined }}>
-                        <div><img className="result-image" src={beforeUrl} alt="Before" draggable={false} /><span>BEFORE</span></div>
-                        <div><img ref={sideAfterImgRef} className="result-image" src={afterUrl} alt="After" draggable={false} /><span>AFTER</span></div>
+                        <div><canvas ref={sideBeforeCanvasRef} className="result-image" role="img" aria-label="Before" /><span>BEFORE</span></div>
+                        <div><canvas ref={sideAfterCanvasRef} className="result-image" role="img" aria-label="After" /><span>AFTER</span></div>
                       </div>
                       {holdingOriginal && (
                         <div className="compare-box holding-original">
-                          <img ref={holdingOriginalImgRef} className="result-image" src={beforeUrl} alt="Original" draggable={false} />
+                          <canvas ref={holdingOriginalCanvasRef} className="result-image" role="img" aria-label="Original" />
                           <span className="compare-tag left">ORIGINAL</span>
                         </div>
                       )}
