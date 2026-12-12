@@ -6,6 +6,13 @@ import {
   formatBytes,
   type ExportFormat
 } from "./exportImage";
+import {
+  DEFAULT_METADATA_POLICY,
+  estimateMetadataOverheadBytes,
+  injectImageMetadata,
+  type ExtractedMetadata,
+  type MetadataPolicy
+} from "./imageMetadata";
 
 export { encodeCanvas, formatBytes, type ExportFormat };
 
@@ -18,6 +25,8 @@ export interface PrepareExportOptions {
   format: ExportFormat;
   quality: number;
   targetKb?: number;
+  metadata?: ExtractedMetadata | null;
+  metadataPolicy?: MetadataPolicy;
   signal?: AbortSignal;
 }
 
@@ -62,6 +71,8 @@ export async function prepareExportBlob(
     format,
     quality,
     targetKb = 0,
+    metadata,
+    metadataPolicy = DEFAULT_METADATA_POLICY,
     signal
   } = options;
   throwIfAborted(signal);
@@ -72,6 +83,28 @@ export async function prepareExportBlob(
 
   const clampedQuality = Math.max(10, Math.min(100, Math.round(quality)));
   const targetBytes = targetKb > 0 ? targetKb * 1024 : 0;
+  const metadataOverheadBytes = estimateMetadataOverheadBytes(metadata, format, metadataPolicy);
+
+  const fittedCacheParams =
+    cache && targetBytes > 0 && format !== "image/png"
+      ? {
+          sourceCanvas,
+          width,
+          height,
+          resizeMode,
+          effectiveBg: bgColor,
+          format,
+          quality: clampedQuality,
+          targetBytes
+        }
+      : null;
+
+  if (cache && fittedCacheParams) {
+    const cachedFitted = cache.getFittedResult(fittedCacheParams);
+    if (cachedFitted) {
+      return cachedFitted;
+    }
+  }
 
   let outCanvas: HTMLCanvasElement;
   let effectiveQuality: number | null = format === "image/png" ? null : clampedQuality;
@@ -102,10 +135,11 @@ export async function prepareExportBlob(
   let outWidth = outCanvas.width;
   let outHeight = outCanvas.height;
   let note = "";
+  let fitStatus: "none" | "fitted" | "exceeded" | "png_unsupported" = "none";
 
-  if (targetBytes > 0 && blob.size > targetBytes) {
+  if (targetBytes > 0 && blob.size + metadataOverheadBytes > targetBytes) {
     if (format === "image/png") {
-      note = `PNG is ${formatBytes(blob.size)} (lossless PNG cannot target file size; switch to JPEG or WebP for automatic size fitting).`;
+      fitStatus = "png_unsupported";
     } else {
       const fit = await fitCanvasToTargetSize({
         sourceCanvas,
@@ -114,6 +148,7 @@ export async function prepareExportBlob(
         format,
         maxQualityPct: clampedQuality,
         targetBytes,
+        metadataOverheadBytes,
         baseWidth: width,
         baseHeight: height,
         resizeMode,
@@ -130,14 +165,15 @@ export async function prepareExportBlob(
         }
       });
       try {
+        throwIfAborted(signal);
         if (fit.fitted && fit.effectiveQuality !== null) {
           blob = fit.blob;
           outWidth = fit.width;
           outHeight = fit.height;
           effectiveQuality = fit.effectiveQuality;
-          note = `Fitted to ${formatBytes(blob.size)} (${outWidth} × ${outHeight}) at ${effectiveQuality}% quality.`;
+          fitStatus = "fitted";
         } else {
-          note = `Smallest possible output (${formatBytes(blob.size)}) still exceeds ${targetKb} KB.`;
+          fitStatus = "exceeded";
         }
       } finally {
         if (fit.allocatedCanvas) {
@@ -146,6 +182,39 @@ export async function prepareExportBlob(
         }
       }
     }
+  }
+
+  let metadataNotice = "";
+  if (metadata && metadataPolicy !== "strip_all") {
+    throwIfAborted(signal);
+    const injected = await injectImageMetadata(blob, format, metadata, metadataPolicy);
+    throwIfAborted(signal);
+    blob = injected.blob;
+    if (injected.fallbackNotice) {
+      metadataNotice = injected.fallbackNotice;
+    }
+  }
+
+  if (fitStatus === "png_unsupported") {
+    note = `PNG is ${formatBytes(blob.size)} (lossless PNG cannot target file size; switch to JPEG or WebP for automatic size fitting).`;
+  } else if (fitStatus === "fitted" && effectiveQuality !== null) {
+    note = `Fitted to ${formatBytes(blob.size)} (${outWidth} × ${outHeight}) at ${effectiveQuality}% quality.`;
+  } else if (fitStatus === "exceeded") {
+    note = `Smallest possible output (${formatBytes(blob.size)}) still exceeds ${targetKb} KB.`;
+  }
+
+  if (metadataNotice) {
+    note = note ? `${note} ${metadataNotice}` : metadataNotice;
+  }
+
+  if (cache && fittedCacheParams && fitStatus === "fitted") {
+    cache.setFittedResult(fittedCacheParams, {
+      blob,
+      width: outWidth,
+      height: outHeight,
+      effectiveQuality,
+      note
+    });
   }
 
   return {

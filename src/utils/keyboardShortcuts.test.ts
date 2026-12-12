@@ -4,16 +4,30 @@ import {
   BRUSH_MAX_SIZE,
   BRUSH_MIN_SIZE,
   BRUSH_SIZE_STEP,
+  canTriggerExportShortcut,
   CUTOUT_BRUSH_MAX_SIZE,
+  DEFAULT_SINGLE_KEY_SHORTCUT_MODE,
+  formatCharacterShortcutHint,
   formatEditHistoryTooltip,
+  formatShortcutBarCombo,
+  getSingleKeyShortcutModeAnnouncement,
   hasShortcutModifier,
   isEditableTarget,
+  isExportShortcut,
   isInteractiveSpaceTarget,
+  loadSingleKeyShortcutMode,
+  matchesCharacterShortcutMode,
   resolveBrushShortcut,
+  resolveHelpShortcut,
   resolveToolShortcut,
   resolveUndoRedoAction,
   resolveZoomShortcut,
+  sanitizeSingleKeyShortcutMode,
+  saveSingleKeyShortcutMode,
+  SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY,
   TOOL_SHORTCUT_KEYS,
+  type ExportShortcutContext,
+  type ShortcutStorageLike,
   type UndoRedoRoutingContext
 } from "./keyboardShortcuts";
 
@@ -171,6 +185,8 @@ describe("resolveToolShortcut", () => {
     expect(resolveToolShortcut({ key: "C" })).toBe("colorRange");
     expect(resolveToolShortcut({ key: "h" })).toBe("hand");
     expect(resolveToolShortcut({ key: "H" })).toBe("hand");
+    expect(resolveToolShortcut({ key: "d" })).toBe("dustScratch");
+    expect(resolveToolShortcut({ key: "D" })).toBe("dustScratch");
     expect(resolveToolShortcut({ key: "s" })).toBe("clone");
     expect(resolveToolShortcut({ key: "S" })).toBe("clone");
     expect(resolveToolShortcut({ key: "j" })).toBe("heal");
@@ -184,6 +200,7 @@ describe("resolveToolShortcut", () => {
       lasso: "L",
       colorRange: "C",
       hand: "H",
+      dustScratch: "D",
       clone: "S",
       heal: "J"
     });
@@ -308,6 +325,66 @@ describe("resolveUndoRedoAction", () => {
     expect(
       resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", altKey: true, commandIdx: 0, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
     ).toBe("none");
+  });
+
+  it("routes Ctrl+Z and Ctrl+Y directly to document edits in Restore for clone and heal tools even when mask steps exist", () => {
+    for (const tool of ["clone", "heal"] as const) {
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 2, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-edit");
+
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, commandIdx: 0, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
+      ).toBe("redo-edit");
+
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, altKey: true, commandIdx: 2, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-edit");
+
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, altKey: true, commandIdx: 0, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
+      ).toBe("redo-edit");
+    }
+  });
+
+  it("returns none instead of falling back to mask history for clone and heal when edit history is exhausted", () => {
+    for (const tool of ["clone", "heal"] as const) {
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 2, commandCount: 2, docStateIdx: 0, docStateCount: 1 }))
+      ).toBe("none");
+
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, commandIdx: 0, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("none");
+    }
+  });
+
+  it("ignores clone and heal undo/redo in Restore when busy or when export/result overlays are open", () => {
+    for (const tool of ["clone", "heal"] as const) {
+      const activeRetouch = { workspace: "restore" as const, tool, commandIdx: 1, commandCount: 2, docStateIdx: 1, docStateCount: 2 };
+      expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeRetouch, busy: true }))).toBe("none");
+      expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeRetouch, busy: true }))).toBe("none");
+      expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeRetouch, showExport: true }))).toBe("none");
+      expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeRetouch, showExport: true }))).toBe("none");
+      expect(resolveUndoRedoAction("undo", createRoutingContext({ ...activeRetouch, showResult: true }))).toBe("none");
+      expect(resolveUndoRedoAction("redo", createRoutingContext({ ...activeRetouch, showResult: true }))).toBe("none");
+    }
+  });
+
+  it("keeps mask tools routed to mask history in Restore", () => {
+    for (const tool of ["object", "wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as const) {
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 1, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-mask");
+
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, commandIdx: 1, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
+      ).toBe("redo-mask");
+
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 0, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("none");
+    }
   });
 
   it("routes undo and redo directly to document edits in Edit, Outpaint, Enhance, and Cutout", () => {
@@ -449,5 +526,252 @@ describe("formatEditHistoryTooltip", () => {
     expect(formatEditHistoryTooltip("undo", "   ")).toBe("Undo edit (Ctrl+Z)");
     expect(formatEditHistoryTooltip("undo", null, "restore")).toBe("Undo edit (Ctrl+Alt+Z)");
     expect(formatEditHistoryTooltip("redo", undefined, "restore")).toBe("Redo edit (Ctrl+Alt+Y)");
+  });
+
+  it("uses Ctrl+Z and Ctrl+Y in Restore when clone or heal is active and keeps Ctrl+Alt+Z/Y for mask tools", () => {
+    for (const tool of ["clone", "heal"] as const) {
+      expect(formatEditHistoryTooltip("undo", "Clone Stamp", "restore", tool)).toBe("Undo edit: Clone Stamp (Ctrl+Z)");
+      expect(formatEditHistoryTooltip("redo", "Healing Brush", "restore", tool)).toBe("Redo edit: Healing Brush (Ctrl+Y)");
+      expect(formatEditHistoryTooltip("undo", null, "restore", tool)).toBe("Undo edit (Ctrl+Z)");
+      expect(formatEditHistoryTooltip("redo", undefined, "restore", tool)).toBe("Redo edit (Ctrl+Y)");
+    }
+    for (const tool of ["object", "wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as const) {
+      expect(formatEditHistoryTooltip("undo", "Rotate 90°", "restore", tool)).toBe("Undo edit: Rotate 90° (Ctrl+Alt+Z)");
+      expect(formatEditHistoryTooltip("redo", "Rotate 90°", "restore", tool)).toBe("Redo edit: Rotate 90° (Ctrl+Alt+Y)");
+    }
+  });
+});
+
+describe("SingleKeyShortcutMode persistence and formatting", () => {
+  function createMemoryStorage(): ShortcutStorageLike & { map: Map<string, string> } {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      }
+    };
+  }
+
+  it("sanitizes valid modes and falls back to single for invalid values", () => {
+    expect(DEFAULT_SINGLE_KEY_SHORTCUT_MODE).toBe("single");
+    expect(sanitizeSingleKeyShortcutMode("single")).toBe("single");
+    expect(sanitizeSingleKeyShortcutMode("alt-shift")).toBe("alt-shift");
+    expect(sanitizeSingleKeyShortcutMode("off")).toBe("off");
+    expect(sanitizeSingleKeyShortcutMode("invalid")).toBe("single");
+    expect(sanitizeSingleKeyShortcutMode(null)).toBe("single");
+    expect(sanitizeSingleKeyShortcutMode(undefined)).toBe("single");
+    expect(sanitizeSingleKeyShortcutMode(123)).toBe("single");
+  });
+
+  it("persists and loads shortcut mode from storage and handles unavailable or throwing storage", () => {
+    const store = createMemoryStorage();
+    expect(loadSingleKeyShortcutMode(store)).toBe("single");
+
+    saveSingleKeyShortcutMode("alt-shift", store);
+    expect(store.map.get(SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY)).toBe("alt-shift");
+    expect(loadSingleKeyShortcutMode(store)).toBe("alt-shift");
+
+    saveSingleKeyShortcutMode("off", store);
+    expect(loadSingleKeyShortcutMode(store)).toBe("off");
+
+    store.map.set(SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY, "corrupted");
+    expect(loadSingleKeyShortcutMode(store)).toBe("single");
+
+    expect(loadSingleKeyShortcutMode(null)).toBe("single");
+    expect(() => saveSingleKeyShortcutMode("off", null)).not.toThrow();
+
+    const throwingStorage: ShortcutStorageLike = {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      }
+    };
+    expect(loadSingleKeyShortcutMode(throwingStorage)).toBe("single");
+    expect(() => saveSingleKeyShortcutMode("alt-shift", throwingStorage)).not.toThrow();
+  });
+
+  it("formats character shortcut hints, bar combos, and live announcements for all three modes", () => {
+    expect(formatCharacterShortcutHint("B", "single")).toBe("B");
+    expect(formatCharacterShortcutHint("B", "alt-shift")).toBe("Alt+Shift+B");
+    expect(formatCharacterShortcutHint("B", "off")).toBeNull();
+
+    expect(formatShortcutBarCombo("[ / ]", "single")).toBe("[ / ]");
+    expect(formatShortcutBarCombo("[ / ]", "alt-shift")).toBe("Alt+Shift + [ / ]");
+    expect(formatShortcutBarCombo("[ / ]", "off")).toBe("Off");
+
+    expect(getSingleKeyShortcutModeAnnouncement("single")).toContain("enabled");
+    expect(getSingleKeyShortcutModeAnnouncement("alt-shift")).toContain("Alt+Shift");
+    expect(getSingleKeyShortcutModeAnnouncement("off")).toContain("off");
+  });
+});
+
+describe("character shortcut modes (single, alt-shift, off) and macOS event.code fallback", () => {
+  it("evaluates matchesCharacterShortcutMode for single, alt-shift, and off", () => {
+    expect(matchesCharacterShortcutMode({}, "single")).toBe(true);
+    expect(matchesCharacterShortcutMode({ shiftKey: true }, "single")).toBe(true);
+    expect(matchesCharacterShortcutMode({ altKey: true }, "single")).toBe(false);
+    expect(matchesCharacterShortcutMode({ ctrlKey: true }, "single")).toBe(false);
+    expect(matchesCharacterShortcutMode({ metaKey: true }, "single")).toBe(false);
+
+    expect(matchesCharacterShortcutMode({ altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(matchesCharacterShortcutMode({ altKey: true, shiftKey: false }, "alt-shift")).toBe(false);
+    expect(matchesCharacterShortcutMode({ altKey: false, shiftKey: true }, "alt-shift")).toBe(false);
+    expect(matchesCharacterShortcutMode({ altKey: true, shiftKey: true, ctrlKey: true }, "alt-shift")).toBe(false);
+    expect(matchesCharacterShortcutMode({ altKey: true, shiftKey: true, metaKey: true }, "alt-shift")).toBe(false);
+
+    expect(matchesCharacterShortcutMode({}, "off")).toBe(false);
+    expect(matchesCharacterShortcutMode({ altKey: true, shiftKey: true }, "off")).toBe(false);
+  });
+
+  it("blocks all 18 character shortcuts in off mode", () => {
+    const toolKeys = ["o", "w", "b", "e", "m", "l", "c", "h", "s", "j"];
+    for (const key of toolKeys) {
+      expect(resolveToolShortcut({ key }, "off")).toBeNull();
+      expect(resolveToolShortcut({ key, altKey: true, shiftKey: true }, "off")).toBeNull();
+    }
+    for (const key of ["[", "]"]) {
+      expect(resolveBrushShortcut({ key }, "off")).toBeNull();
+      expect(resolveBrushShortcut({ key, altKey: true, shiftKey: true }, "off")).toBeNull();
+    }
+    for (const key of ["+", "=", "-", "0", "1"]) {
+      expect(resolveZoomShortcut({ key }, "off")).toBeNull();
+      expect(resolveZoomShortcut({ key, altKey: true, shiftKey: true }, "off")).toBeNull();
+    }
+    expect(resolveHelpShortcut({ key: "?" }, "off")).toBe(false);
+    expect(resolveHelpShortcut({ key: "?", altKey: true, shiftKey: true, code: "Slash" }, "off")).toBe(false);
+  });
+
+  it("resolves ? help shortcut in single and alt-shift modes including macOS Option+Shift Slash fallback", () => {
+    expect(resolveHelpShortcut({ key: "?", shiftKey: true }, "single")).toBe(true);
+    expect(resolveHelpShortcut({ key: "?", ctrlKey: true }, "single")).toBe(false);
+    expect(resolveHelpShortcut({ key: "?", altKey: true }, "single")).toBe(false);
+    expect(resolveHelpShortcut({ key: "/" }, "single")).toBe(false);
+
+    expect(resolveHelpShortcut({ key: "?" }, "alt-shift")).toBe(false);
+    expect(resolveHelpShortcut({ key: "?", altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(resolveHelpShortcut({ key: "¿", code: "Slash", altKey: true, shiftKey: true }, "alt-shift")).toBe(true);
+    expect(resolveHelpShortcut({ key: "?", code: "Slash", altKey: true, shiftKey: true, ctrlKey: true }, "alt-shift")).toBe(false);
+    expect(resolveHelpShortcut({ key: "?", code: "Slash", altKey: true, shiftKey: true, metaKey: true }, "alt-shift")).toBe(false);
+  });
+
+  it("requires Alt+Shift for all 10 tool shortcuts in alt-shift mode and supports macOS dead-key/symbol e.code fallback", () => {
+    const cases: Array<{ key: string; macKey: string; code: string; tool: string }> = [
+      { key: "O", macKey: "Ø", code: "KeyO", tool: "object" },
+      { key: "W", macKey: "„", code: "KeyW", tool: "wand" },
+      { key: "B", macKey: "ı", code: "KeyB", tool: "brush" },
+      { key: "E", macKey: "Dead", code: "KeyE", tool: "eraser" },
+      { key: "M", macKey: "Â", code: "KeyM", tool: "box" },
+      { key: "L", macKey: "Ò", code: "KeyL", tool: "lasso" },
+      { key: "C", macKey: "Ç", code: "KeyC", tool: "colorRange" },
+      { key: "H", macKey: "Ó", code: "KeyH", tool: "hand" },
+      { key: "S", macKey: "Í", code: "KeyS", tool: "clone" },
+      { key: "J", macKey: "Ô", code: "KeyJ", tool: "heal" }
+    ];
+
+    for (const c of cases) {
+      expect(resolveToolShortcut({ key: c.key, code: c.code }, "alt-shift")).toBeNull();
+      expect(resolveToolShortcut({ key: c.key, code: c.code, altKey: true }, "alt-shift")).toBeNull();
+      expect(resolveToolShortcut({ key: c.key, code: c.code, shiftKey: true }, "alt-shift")).toBeNull();
+      expect(resolveToolShortcut({ key: c.key, code: c.code, altKey: true, shiftKey: true, ctrlKey: true }, "alt-shift")).toBeNull();
+      expect(resolveToolShortcut({ key: c.key, code: c.code, altKey: true, shiftKey: true, metaKey: true }, "alt-shift")).toBeNull();
+
+      expect(resolveToolShortcut({ key: c.key, code: c.code, altKey: true, shiftKey: true }, "alt-shift")).toBe(c.tool);
+      expect(resolveToolShortcut({ key: c.macKey, code: c.code, altKey: true, shiftKey: true }, "alt-shift")).toBe(c.tool);
+    }
+  });
+
+  it("requires Alt+Shift for brush and zoom shortcuts in alt-shift mode and supports shifted keys and macOS e.code fallback", () => {
+    expect(resolveBrushShortcut({ key: "[" }, "alt-shift")).toBeNull();
+    expect(resolveBrushShortcut({ key: "]" }, "alt-shift")).toBeNull();
+    expect(resolveBrushShortcut({ key: "{", code: "BracketLeft", altKey: true, shiftKey: true }, "alt-shift")).toBe(-1);
+    expect(resolveBrushShortcut({ key: "}", code: "BracketRight", altKey: true, shiftKey: true }, "alt-shift")).toBe(1);
+    expect(resolveBrushShortcut({ key: "”", code: "BracketLeft", altKey: true, shiftKey: true }, "alt-shift")).toBe(-1);
+    expect(resolveBrushShortcut({ key: "’", code: "BracketRight", altKey: true, shiftKey: true }, "alt-shift")).toBe(1);
+
+    expect(resolveZoomShortcut({ key: "+" }, "alt-shift")).toBeNull();
+    expect(resolveZoomShortcut({ key: "=" }, "alt-shift")).toBeNull();
+    expect(resolveZoomShortcut({ key: "-" }, "alt-shift")).toBeNull();
+    expect(resolveZoomShortcut({ key: "0" }, "alt-shift")).toBeNull();
+    expect(resolveZoomShortcut({ key: "1" }, "alt-shift")).toBeNull();
+
+    expect(resolveZoomShortcut({ key: "+", code: "Equal", altKey: true, shiftKey: true }, "alt-shift")).toBe("in");
+    expect(resolveZoomShortcut({ key: "±", code: "Equal", altKey: true, shiftKey: true }, "alt-shift")).toBe("in");
+    expect(resolveZoomShortcut({ key: "_", code: "Minus", altKey: true, shiftKey: true }, "alt-shift")).toBe("out");
+    expect(resolveZoomShortcut({ key: "—", code: "Minus", altKey: true, shiftKey: true }, "alt-shift")).toBe("out");
+    expect(resolveZoomShortcut({ key: ")", code: "Digit0", altKey: true, shiftKey: true }, "alt-shift")).toBe("fit");
+    expect(resolveZoomShortcut({ key: "‚", code: "Digit0", altKey: true, shiftKey: true }, "alt-shift")).toBe("fit");
+    expect(resolveZoomShortcut({ key: "!", code: "Digit1", altKey: true, shiftKey: true }, "alt-shift")).toBe("actual");
+    expect(resolveZoomShortcut({ key: "⁄", code: "Digit1", altKey: true, shiftKey: true }, "alt-shift")).toBe("actual");
+  });
+});
+
+describe("isExportShortcut", () => {
+  it("matches Ctrl/Cmd+S, Ctrl/Cmd+Shift+S, and Ctrl/Cmd+Shift+E case-insensitively", () => {
+    expect(isExportShortcut({ key: "s", ctrlKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "S", ctrlKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "s", metaKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "S", metaKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "s", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "S", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "s", metaKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "S", metaKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "e", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "E", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "e", metaKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "E", metaKey: true, shiftKey: true })).toBe(true);
+  });
+
+  it("ignores unmodified S/E, Shift-only S/E, Ctrl/Cmd+E without Shift, Alt combinations, and unrelated keys", () => {
+    expect(isExportShortcut({ key: "s" })).toBe(false);
+    expect(isExportShortcut({ key: "S" })).toBe(false);
+    expect(isExportShortcut({ key: "s", shiftKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "e" })).toBe(false);
+    expect(isExportShortcut({ key: "E", shiftKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "e", ctrlKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "e", metaKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "s", ctrlKey: true, altKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "s", metaKey: true, altKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "s", ctrlKey: true, shiftKey: true, altKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "e", ctrlKey: true, shiftKey: true, altKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "e", metaKey: true, shiftKey: true, altKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "c", ctrlKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "z", metaKey: true, shiftKey: true })).toBe(false);
+  });
+});
+
+function createExportContext(overrides: Partial<ExportShortcutContext> = {}): ExportShortcutContext {
+  return {
+    hasImage: true,
+    workspace: "restore",
+    busy: false,
+    showExport: false,
+    showProjectsDrawer: false,
+    textActive: false,
+    pendingSwitch: false,
+    pendingWorkspaceTab: false,
+    ...overrides
+  };
+}
+
+describe("canTriggerExportShortcut", () => {
+  it("allows export in single-image workspaces when an image is loaded and nothing is blocking", () => {
+    for (const workspace of ["restore", "edit", "expand", "enhance", "cutout"] as const) {
+      expect(canTriggerExportShortcut(createExportContext({ workspace }))).toBe(true);
+    }
+  });
+
+  it("blocks export when no image is loaded, in batch mode, when busy, or when modals/text editing are active", () => {
+    expect(canTriggerExportShortcut(createExportContext({ hasImage: false }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ workspace: "batch" }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ busy: true }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ showExport: true }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ showProjectsDrawer: true }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ textActive: true }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ pendingSwitch: true }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ pendingWorkspaceTab: true }))).toBe(false);
   });
 });
