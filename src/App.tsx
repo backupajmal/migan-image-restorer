@@ -13000,7 +13000,7 @@ export default function App() {
               const hasAnyExpand = hasOutpaintPadding(activeBorders);
               return (
               <>
-                <div className="insp-scroll">
+                <div className="insp-scroll insp-scroll--outpaint">
                 <div className="insp-section">
                   <div className="insp-title">Aspect Ratio & Quick Presets</div>
                   <div className="tool-pills">
@@ -13018,7 +13018,7 @@ export default function App() {
 
                 <div className="insp-section">
                   <div className="insp-title">Custom Borders (px)</div>
-                  <div className="adj-sliders">
+                  <div className="outpaint-border-grid">
                     <label>Left<input type="number" min={0} max={2048} value={activeBorders.left} disabled={!fileName || busy} onChange={e => updateOutpaintBorderInput("left", Number(e.target.value))} /></label>
                     <label>Right<input type="number" min={0} max={2048} value={activeBorders.right} disabled={!fileName || busy} onChange={e => updateOutpaintBorderInput("right", Number(e.target.value))} /></label>
                     <label>Top<input type="number" min={0} max={2048} value={activeBorders.top} disabled={!fileName || busy} onChange={e => updateOutpaintBorderInput("top", Number(e.target.value))} /></label>
@@ -13438,14 +13438,27 @@ export default function App() {
             {workspace === "cutout" && (
               <>
                 <div className="insp-scroll">
-                {!cutoutActive && (
-                  <div className="cutout-prerun-notice">
-                    Run Remove background to unlock transform, outline, trim, backdrop, shadow, edge, and touch-up controls.
+                {!cutoutActive ? (
+                  <div className="insp-section cutout-prerun-card">
+                    <div className="insp-title">Ready to Remove Background</div>
+                    <p className="cutout-prerun-desc">
+                      Isolate the subject on-device to unlock post-cutout editing controls:
+                    </p>
+                    <ul className="cutout-prerun-list">
+                      <li><strong>Backdrop</strong> — Transparent, solid, gradient, image, or blur</li>
+                      <li><strong>Drop Shadow</strong> — Blur, opacity, and X/Y offset</li>
+                      <li><strong>Edge Refinement</strong> — Edge feather and alpha threshold</li>
+                      <li><strong>Touch-up Brush</strong> — Paint to keep or remove details</li>
+                      <li><strong>Use as Mask</strong> — Send subject or background to Edit, Restore, or Enhance</li>
+                    </ul>
+                    <small className="hint-text">
+                      Click Remove background below to get started.
+                    </small>
                   </div>
-                )}
-
+                ) : (
+                  <>
                 <div
-                  className={`cutout-mode-toggle ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  className="cutout-mode-toggle"
                   role="tablist"
                   aria-label="Cutout canvas interaction mode"
                 >
@@ -13453,7 +13466,7 @@ export default function App() {
                     type="button"
                     role="tab"
                     aria-selected={cutoutInteractionMode === "transform"}
-                    className={`cutout-mode-btn ${cutoutActive && cutoutInteractionMode === "transform" ? "active" : ""}`}
+                    className={`cutout-mode-btn ${cutoutInteractionMode === "transform" ? "active" : ""}`}
                     onClick={() => setCutoutInteractionMode("transform")}
                     disabled={cutoutControlsDisabled}
                   >
@@ -13463,16 +13476,15 @@ export default function App() {
                     type="button"
                     role="tab"
                     aria-selected={cutoutInteractionMode === "brush"}
-                    className={`cutout-mode-btn ${cutoutActive && cutoutInteractionMode === "brush" ? "active" : ""}`}
+                    className={`cutout-mode-btn ${cutoutInteractionMode === "brush" ? "active" : ""}`}
                     onClick={() => setCutoutInteractionMode("brush")}
                     disabled={cutoutControlsDisabled}
                   >
                     Touch-up Brush
                   </button>
                 </div>
-
                 <div
-                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
                   <div className="insp-title">Backdrop</div>
@@ -13657,7 +13669,7 @@ export default function App() {
                 </div>
 
                 <div
-                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
                   <div className="insp-title">Subject Transform</div>
@@ -13986,7 +13998,7 @@ export default function App() {
                 </div>
 
                 <div
-                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
                   <div className="insp-title">Edge Refinement</div>
@@ -14045,7 +14057,7 @@ export default function App() {
                 </div>
 
                 <div
-                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
                   <div className="insp-title">Touch-up Brush</div>
@@ -14117,7 +14129,7 @@ export default function App() {
                 </div>
 
                 <div
-                  className={`insp-section ${!cutoutActive ? "insp-section--locked" : ""}`}
+                  className="insp-section"
                   aria-disabled={cutoutControlsDisabled || undefined}
                 >
                   <div className="cutout-card-head">
@@ -14153,6 +14165,8 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                  </>
+                )}
                 </div>
 
                 <div className="insp-actions">
