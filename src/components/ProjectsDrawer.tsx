@@ -6,6 +6,7 @@ import {
   type FocusContainerLike,
   type TabKeyEventLike
 } from "../utils/focusTrap";
+import { isSafeRasterMimeType } from "../utils/projectArchive";
 import { formatRelativeTime } from "../utils/sessionStorage";
 
 export interface ProjectsDrawerKeyEventLike extends TabKeyEventLike {
@@ -56,7 +57,7 @@ function ProjectThumbnail({
   const [url, setUrl] = useState("");
 
   useEffect(() => {
-    if (!blob) {
+    if (!blob || !isSafeRasterMimeType(blob.type)) {
       setUrl("");
       return;
     }
