@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SESSION_SCHEMA_VERSION, type PersistedSession } from "../types/document";
 import {
   ACTIVE_SESSION_KEY,
+  blobToCanvas,
   clearAllSessions,
   clearSessionRecord,
   deleteSessionById,
@@ -11,6 +12,7 @@ import {
   formatRelativeTime,
   formatStorageMb,
   generateDuplicateFileName,
+  ImagePixelLimitError,
   listSessionSummaries,
   loadSessionById,
   migrateLegacyActiveSession,
@@ -1206,5 +1208,503 @@ describe("sessionStorage dual-store summaries", () => {
     expect(mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.size).toBe(2);
     const reloadedOther = await loadSessionById("other-proj", mock.factory);
     expect(reloadedOther?.editStates.length).toBe(3);
+  });
+
+  it("persists and restores document.original.metadata and counts its byte budget", async () => {
+    const mock = createMockIndexedDB();
+    const baseSession = makeSession([4_000], 0);
+    const bytesWithoutMeta = estimateSessionBytes(baseSession);
+
+    const iccBytes = new Uint8Array(2048);
+    iccBytes.fill(0x42);
+    const sessionWithMeta: PersistedSession = {
+      ...baseSession,
+      id: "meta-session-1",
+      document: {
+        ...baseSession.document,
+        id: "meta-session-1",
+        original: {
+          ...baseSession.document.original,
+          metadata: {
+            sourceFormat: "image/jpeg",
+            icc: iccBytes,
+            summary: {
+              camera: "Fujifilm X-T5",
+              dateTaken: "2024-08-14 17:42:10",
+              colorProfile: "Display P3 (ICC)",
+              hasGps: true,
+              hasExif: true,
+              hasIptc: false,
+              hasIcc: true,
+              hasXmp: false
+            },
+            totalBytes: iccBytes.byteLength
+          }
+        }
+      }
+    };
+
+    expect(estimateSessionBytes(sessionWithMeta)).toBe(bytesWithoutMeta + 2048);
+
+    const saveRes = await saveSessionRecord(sessionWithMeta, {
+      indexedDBFactory: mock.factory,
+      budgetBytes: 100_000
+    });
+    expect(saveRes.ok).toBe(true);
+
+    const loaded = await loadSessionById("meta-session-1", mock.factory);
+    expect(loaded?.document.original.metadata?.summary.camera).toBe("Fujifilm X-T5");
+    expect(loaded?.document.original.metadata?.summary.hasGps).toBe(true);
+    expect(loaded?.document.original.metadata?.icc?.byteLength).toBe(2048);
+  });
+});
+
+describe("sessionStorage write transaction error handling", () => {
+  function createFaultyDualStoreFactory(options: {
+    initialSessions?: Array<[string, PersistedSession]>;
+    initialSummaries?: Array<[string, unknown]>;
+    throwOn?: {
+      storeName: string;
+      op: "put" | "delete" | "clear";
+      error?: Error;
+    };
+    failRequestOn?: {
+      storeName: string;
+      op: "put" | "delete" | "clear";
+      error?: Error;
+    };
+    omitAbort?: boolean;
+    syncOnAbort?: boolean;
+  }) {
+    const stores = new Map<string, Map<string, unknown>>([
+      [SESSION_STORE_NAME, new Map(options.initialSessions ?? [])],
+      [SESSION_SUMMARY_STORE_NAME, new Map(options.initialSummaries ?? [])]
+    ]);
+    let abortCalls = 0;
+    let onAbortInvocations = 0;
+    let closeCalls = 0;
+
+    const factory = {
+      open(_name: string, _version?: number) {
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: {
+              contains: (storeName: string) => stores.has(storeName)
+            },
+            createObjectStore: () => ({}),
+            close: () => {
+              closeCalls += 1;
+            },
+            transaction(storeNames: string | string[], mode: string) {
+              const allowed = Array.isArray(storeNames) ? storeNames : [storeNames];
+              const snapshots = new Map<string, Map<string, unknown>>();
+              if (mode === "readwrite") {
+                for (const name of allowed) {
+                  const existing = stores.get(name);
+                  if (existing) snapshots.set(name, new Map(existing));
+                }
+              }
+
+              let aborted = false;
+              let pendingOps = 0;
+
+              const tx: Record<string, unknown> = {
+                error: null,
+                objectStore(name: string) {
+                  const map = stores.get(name)!;
+                  const scheduleComplete = () => {
+                    queueMicrotask(() => {
+                      if (!aborted && pendingOps === 0 && typeof tx.oncomplete === "function") {
+                        (tx.oncomplete as () => void)();
+                      }
+                    });
+                  };
+
+                  return {
+                    get(key: string) {
+                      const getReq: Record<string, unknown> = {};
+                      queueMicrotask(() => {
+                        getReq.result = map.get(key);
+                        if (typeof getReq.onsuccess === "function") (getReq.onsuccess as () => void)();
+                      });
+                      return getReq;
+                    },
+                    put(record: { id: string }) {
+                      if (options.throwOn?.storeName === name && options.throwOn.op === "put") {
+                        throw options.throwOn.error ?? new Error("Sync put failure");
+                      }
+                      pendingOps += 1;
+                      const putReq: Record<string, unknown> = {};
+                      queueMicrotask(() => {
+                        pendingOps -= 1;
+                        if (aborted) return;
+                        if (options.failRequestOn?.storeName === name && options.failRequestOn.op === "put") {
+                          const err = options.failRequestOn.error ?? new Error("Async put request failure");
+                          putReq.error = err;
+                          if (typeof putReq.onerror === "function") (putReq.onerror as () => void)();
+                          // Also fire oncomplete afterwards to ensure settled guard prevents double settlement
+                          if (typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
+                          return;
+                        }
+                        map.set(record.id, record);
+                        if (typeof putReq.onsuccess === "function") (putReq.onsuccess as () => void)();
+                        scheduleComplete();
+                      });
+                      return putReq;
+                    },
+                    delete(key: string) {
+                      if (options.throwOn?.storeName === name && options.throwOn.op === "delete") {
+                        throw options.throwOn.error ?? new Error("Sync delete failure");
+                      }
+                      pendingOps += 1;
+                      const delReq: Record<string, unknown> = {};
+                      queueMicrotask(() => {
+                        pendingOps -= 1;
+                        if (aborted) return;
+                        if (options.failRequestOn?.storeName === name && options.failRequestOn.op === "delete") {
+                          const err = options.failRequestOn.error ?? new Error("Async delete request failure");
+                          delReq.error = err;
+                          if (typeof delReq.onerror === "function") (delReq.onerror as () => void)();
+                          if (typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
+                          return;
+                        }
+                        map.delete(key);
+                        if (typeof delReq.onsuccess === "function") (delReq.onsuccess as () => void)();
+                        scheduleComplete();
+                      });
+                      return delReq;
+                    },
+                    clear() {
+                      if (options.throwOn?.storeName === name && options.throwOn.op === "clear") {
+                        throw options.throwOn.error ?? new Error("Sync clear failure");
+                      }
+                      pendingOps += 1;
+                      const clearReq: Record<string, unknown> = {};
+                      queueMicrotask(() => {
+                        pendingOps -= 1;
+                        if (aborted) return;
+                        if (options.failRequestOn?.storeName === name && options.failRequestOn.op === "clear") {
+                          const err = options.failRequestOn.error ?? new Error("Async clear request failure");
+                          clearReq.error = err;
+                          if (typeof clearReq.onerror === "function") (clearReq.onerror as () => void)();
+                          if (typeof tx.oncomplete === "function") (tx.oncomplete as () => void)();
+                          return;
+                        }
+                        map.clear();
+                        if (typeof clearReq.onsuccess === "function") (clearReq.onsuccess as () => void)();
+                        scheduleComplete();
+                      });
+                      return clearReq;
+                    }
+                  };
+                }
+              };
+
+              if (!options.omitAbort) {
+                tx.abort = () => {
+                  abortCalls += 1;
+                  if (aborted) return;
+                  aborted = true;
+                  for (const [snapName, snap] of snapshots) {
+                    stores.set(snapName, new Map(snap));
+                  }
+                  const fireAbort = () => {
+                    onAbortInvocations += 1;
+                    if (typeof tx.onabort === "function") (tx.onabort as () => void)();
+                  };
+                  if (options.syncOnAbort) {
+                    fireAbort();
+                  } else {
+                    queueMicrotask(fireAbort);
+                  }
+                };
+              }
+
+              return tx;
+            }
+          };
+          req.result = db;
+          if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+        });
+        return req;
+      }
+    } as unknown as IDBFactory;
+
+    return {
+      factory,
+      stores,
+      getAbortCalls: () => abortCalls,
+      getOnAbortInvocations: () => onAbortInvocations,
+      getCloseCalls: () => closeCalls
+    };
+  }
+
+  it("aborts and rolls back deleteSessionById on synchronous mid-transaction error", async () => {
+    const proj: PersistedSession = {
+      ...makeSession([4_000], 0),
+      id: "del-proj",
+      document: { ...makeSession([4_000], 0).document, id: "del-proj" }
+    };
+    const faulty = createFaultyDualStoreFactory({
+      initialSessions: [[proj.id, proj]],
+      initialSummaries: [[proj.id, { ...extractSessionSummary(proj), editStateCount: 1 }]],
+      throwOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "delete" },
+      syncOnAbort: true
+    });
+
+    const result = await deleteSessionById(proj.id, faulty.factory);
+    expect(result).toBe(false);
+    expect(faulty.getAbortCalls()).toBe(1);
+    expect(faulty.getOnAbortInvocations()).toBe(1);
+    expect(faulty.getCloseCalls()).toBe(1);
+    // Partial delete in sessions store was rolled back by tx.abort()
+    expect(faulty.stores.get(SESSION_STORE_NAME)?.has(proj.id)).toBe(true);
+    expect(faulty.stores.get(SESSION_SUMMARY_STORE_NAME)?.has(proj.id)).toBe(true);
+  });
+
+  it("aborts and rolls back clearAllSessions on synchronous mid-transaction error", async () => {
+    const proj: PersistedSession = {
+      ...makeSession([4_000], 0),
+      id: "clear-proj",
+      document: { ...makeSession([4_000], 0).document, id: "clear-proj" }
+    };
+    const faulty = createFaultyDualStoreFactory({
+      initialSessions: [[proj.id, proj]],
+      initialSummaries: [[proj.id, { ...extractSessionSummary(proj), editStateCount: 1 }]],
+      throwOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "clear" }
+    });
+
+    const result = await clearAllSessions(faulty.factory);
+    expect(result).toBe(false);
+    expect(faulty.getAbortCalls()).toBe(1);
+    expect(faulty.getCloseCalls()).toBe(1);
+    expect(faulty.stores.get(SESSION_STORE_NAME)?.has(proj.id)).toBe(true);
+    expect(faulty.stores.get(SESSION_SUMMARY_STORE_NAME)?.has(proj.id)).toBe(true);
+  });
+
+  it("aborts and rolls back migrateLegacyActiveSession on synchronous mid-transaction error", async () => {
+    const legacy = makeSession([5_000], 0);
+    const faulty = createFaultyDualStoreFactory({
+      initialSessions: [[ACTIVE_SESSION_KEY, legacy]],
+      initialSummaries: [[ACTIVE_SESSION_KEY, { ...extractSessionSummary(legacy), editStateCount: 1 }]],
+      throwOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "put" }
+    });
+
+    const migratedId = await migrateLegacyActiveSession(faulty.factory);
+    expect(migratedId).toBeNull();
+    expect(faulty.getAbortCalls()).toBe(1);
+    expect(faulty.getCloseCalls()).toBe(1);
+    // Legacy record must remain intact after rollback
+    expect(faulty.stores.get(SESSION_STORE_NAME)?.has(ACTIVE_SESSION_KEY)).toBe(true);
+    expect(faulty.stores.get(SESSION_STORE_NAME)?.size).toBe(1);
+  });
+
+  it("handles request-level onerror cleanly without double settlement in delete, clear, and migration", async () => {
+    const legacy = makeSession([4_000], 0);
+
+    const delFaulty = createFaultyDualStoreFactory({
+      initialSessions: [[ACTIVE_SESSION_KEY, legacy]],
+      initialSummaries: [[ACTIVE_SESSION_KEY, { ...extractSessionSummary(legacy), editStateCount: 1 }]],
+      failRequestOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "delete" }
+    });
+    expect(await deleteSessionById(ACTIVE_SESSION_KEY, delFaulty.factory)).toBe(false);
+
+    const clearFaulty = createFaultyDualStoreFactory({
+      initialSessions: [[ACTIVE_SESSION_KEY, legacy]],
+      initialSummaries: [[ACTIVE_SESSION_KEY, { ...extractSessionSummary(legacy), editStateCount: 1 }]],
+      failRequestOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "clear" }
+    });
+    expect(await clearAllSessions(clearFaulty.factory)).toBe(false);
+
+    const migrateFaulty = createFaultyDualStoreFactory({
+      initialSessions: [[ACTIVE_SESSION_KEY, legacy]],
+      initialSummaries: [[ACTIVE_SESSION_KEY, { ...extractSessionSummary(legacy), editStateCount: 1 }]],
+      failRequestOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "delete" }
+    });
+    expect(await migrateLegacyActiveSession(migrateFaulty.factory)).toBeNull();
+  });
+
+  it("settles cleanly on synchronous error when minimal IDB mock omits tx.abort()", async () => {
+    const proj: PersistedSession = {
+      ...makeSession([4_000], 0),
+      id: "no-abort-proj",
+      document: { ...makeSession([4_000], 0).document, id: "no-abort-proj" }
+    };
+    const faulty = createFaultyDualStoreFactory({
+      initialSessions: [[proj.id, proj]],
+      initialSummaries: [[proj.id, { ...extractSessionSummary(proj), editStateCount: 1 }]],
+      throwOn: { storeName: SESSION_SUMMARY_STORE_NAME, op: "delete" },
+      omitAbort: true
+    });
+
+    expect(await deleteSessionById(proj.id, faulty.factory)).toBe(false);
+    expect(faulty.getAbortCalls()).toBe(0);
+    expect(faulty.getCloseCalls()).toBe(1);
+  });
+});
+
+describe("blobToCanvas pixel limit guard", () => {
+  const originalCreateImageBitmap = globalThis.createImageBitmap;
+  const originalDocument = globalThis.document;
+  const originalImage = globalThis.Image;
+  const originalCreateObjectURL = URL.createObjectURL;
+  const originalRevokeObjectURL = URL.revokeObjectURL;
+
+  afterEach(() => {
+    Object.defineProperty(globalThis, "createImageBitmap", {
+      value: originalCreateImageBitmap,
+      configurable: true,
+      writable: true
+    });
+    Object.defineProperty(globalThis, "document", {
+      value: originalDocument,
+      configurable: true,
+      writable: true
+    });
+    Object.defineProperty(globalThis, "Image", {
+      value: originalImage,
+      configurable: true,
+      writable: true
+    });
+    URL.createObjectURL = originalCreateObjectURL;
+    URL.revokeObjectURL = originalRevokeObjectURL;
+  });
+
+  it("rejects oversized ImageBitmap before allocating a canvas and closes the bitmap", async () => {
+    const closeSpy = vi.fn<() => void>();
+    const createElementSpy = vi.fn<(tagName: string) => HTMLCanvasElement>();
+    const imageCtorSpy = vi.fn<() => void>();
+
+    Object.defineProperty(globalThis, "createImageBitmap", {
+      value: vi.fn<(blob: Blob) => Promise<ImageBitmap>>(async () => ({
+        width: 8001,
+        height: 8000,
+        close: closeSpy
+      }) as unknown as ImageBitmap),
+      configurable: true,
+      writable: true
+    });
+    Object.defineProperty(globalThis, "document", {
+      value: { createElement: createElementSpy } as unknown as Document,
+      configurable: true,
+      writable: true
+    });
+    Object.defineProperty(globalThis, "Image", {
+      value: class {
+        constructor() {
+          imageCtorSpy();
+        }
+      },
+      configurable: true,
+      writable: true
+    });
+
+    await expect(blobToCanvas(makeBlob(64), 64_000_000)).rejects.toThrow(ImagePixelLimitError);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(createElementSpy).not.toHaveBeenCalled();
+    expect(imageCtorSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects oversized HTMLImageElement in the fallback path before allocating a canvas", async () => {
+    const createElementSpy = vi.fn<(tagName: string) => HTMLCanvasElement>();
+    const revokeSpy = vi.fn<(url: string) => void>();
+
+    Object.defineProperty(globalThis, "createImageBitmap", {
+      value: undefined,
+      configurable: true,
+      writable: true
+    });
+    Object.defineProperty(globalThis, "document", {
+      value: { createElement: createElementSpy } as unknown as Document,
+      configurable: true,
+      writable: true
+    });
+    URL.createObjectURL = vi.fn<(obj: Blob | MediaSource) => string>(() => "blob:mock-oversized");
+    URL.revokeObjectURL = revokeSpy;
+    Object.defineProperty(globalThis, "Image", {
+      value: class MockImage {
+        naturalWidth = 8001;
+        naturalHeight = 8000;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        set src(_value: string) {
+          queueMicrotask(() => {
+            this.onload?.();
+          });
+        }
+      },
+      configurable: true,
+      writable: true
+    });
+
+    await expect(blobToCanvas(makeBlob(64), 64_000_000)).rejects.toThrow(ImagePixelLimitError);
+    expect(revokeSpy).toHaveBeenCalledWith("blob:mock-oversized");
+    expect(createElementSpy).not.toHaveBeenCalled();
+  });
+
+  it("allocates and draws a canvas when within maxPixels in both paths", async () => {
+    const drawImageSpy = vi.fn<(...args: unknown[]) => void>();
+    const closeSpy = vi.fn<() => void>();
+    const createElementSpy = vi.fn<(tagName: string) => HTMLCanvasElement>(
+      () =>
+        ({
+          width: 0,
+          height: 0,
+          getContext: () => ({ drawImage: drawImageSpy })
+        }) as unknown as HTMLCanvasElement
+    );
+
+    Object.defineProperty(globalThis, "document", {
+      value: { createElement: createElementSpy } as unknown as Document,
+      configurable: true,
+      writable: true
+    });
+
+    // 1. createImageBitmap path
+    Object.defineProperty(globalThis, "createImageBitmap", {
+      value: vi.fn<(blob: Blob) => Promise<ImageBitmap>>(async () => ({
+        width: 100,
+        height: 50,
+        close: closeSpy
+      }) as unknown as ImageBitmap),
+      configurable: true,
+      writable: true
+    });
+
+    const bmpCanvas = await blobToCanvas(makeBlob(64), 10_000);
+    expect(bmpCanvas.width).toBe(100);
+    expect(bmpCanvas.height).toBe(50);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(drawImageSpy).toHaveBeenCalledTimes(1);
+
+    // 2. HTMLImageElement fallback path
+    Object.defineProperty(globalThis, "createImageBitmap", {
+      value: undefined,
+      configurable: true,
+      writable: true
+    });
+    URL.createObjectURL = vi.fn<(obj: Blob | MediaSource) => string>(() => "blob:mock-ok");
+    URL.revokeObjectURL = vi.fn<(url: string) => void>();
+    Object.defineProperty(globalThis, "Image", {
+      value: class MockImage {
+        naturalWidth = 80;
+        naturalHeight = 40;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        set src(_value: string) {
+          queueMicrotask(() => {
+            this.onload?.();
+          });
+        }
+      },
+      configurable: true,
+      writable: true
+    });
+
+    const imgCanvas = await blobToCanvas(makeBlob(64), 10_000);
+    expect(imgCanvas.width).toBe(80);
+    expect(imgCanvas.height).toBe(40);
+    expect(drawImageSpy).toHaveBeenCalledTimes(2);
   });
 });

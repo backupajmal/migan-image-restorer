@@ -1,6 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { SessionSummary } from "../types/document";
-import { resolveReturnFocusTarget, trapFocusOnTab } from "../utils/focusTrap";
+import {
+  resolveReturnFocusTarget,
+  trapFocusOnTab,
+  type FocusContainerLike,
+  type TabKeyEventLike
+} from "../utils/focusTrap";
+import { isSafeRasterMimeType } from "../utils/projectArchive";
 import { formatRelativeTime, formatStorageMb } from "../utils/sessionStorage";
 
 export type ProjectSortMode = "recent" | "name" | "largest";
@@ -33,6 +39,40 @@ export function filterAndSortProjects(
   return filtered;
 }
 
+export interface ProjectsDrawerKeyEventLike extends TabKeyEventLike {
+  stopPropagation: () => void;
+}
+
+export function handleProjectsDrawerKeyDown(
+  e: ProjectsDrawerKeyEventLike,
+  options: {
+    renamingProjectId?: string | null;
+    onCancelRename?: () => void;
+    confirmingDeleteId: string | null;
+    onCancelDelete: (projectId: string) => void;
+    onClose: () => void;
+    container: FocusContainerLike | null;
+  }
+): void {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    if (options.renamingProjectId && options.onCancelRename) {
+      options.onCancelRename();
+      return;
+    }
+    if (options.confirmingDeleteId) {
+      options.onCancelDelete(options.confirmingDeleteId);
+      return;
+    }
+    options.onClose();
+    return;
+  }
+  if (e.key === "Tab") {
+    trapFocusOnTab(e, options.container);
+  }
+}
+
 function ProjectThumbnail({
   blob,
   fileName,
@@ -45,7 +85,7 @@ function ProjectThumbnail({
   const [url, setUrl] = useState("");
 
   useEffect(() => {
-    if (!blob) {
+    if (!blob || !isSafeRasterMimeType(blob.type)) {
       setUrl("");
       return;
     }
@@ -82,6 +122,9 @@ interface ProjectsDrawerProps {
   onExportProject: (id: string) => void;
   onDeleteProject: (id: string) => void;
   onImportClick: () => void;
+  deletedProjectName?: string | null;
+  onUndoDeleteProject?: () => void;
+  onDismissDeleteUndo?: () => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
@@ -101,6 +144,9 @@ export function ProjectsDrawer({
   onExportProject,
   onDeleteProject,
   onImportClick,
+  deletedProjectName,
+  onUndoDeleteProject,
+  onDismissDeleteUndo,
   returnFocusRef
 }: ProjectsDrawerProps) {
   const [now, setNow] = useState<number>(() => Date.now());
@@ -114,6 +160,9 @@ export function ProjectsDrawer({
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const confirmCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const deleteBtnRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+  const restoreDeleteFocusIdRef = useRef<string | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
 
@@ -122,8 +171,19 @@ export function ProjectsDrawer({
     [projects, searchQuery, sortMode]
   );
 
+  const cancelDeleteConfirmation = useCallback((projectId: string) => {
+    restoreDeleteFocusIdRef.current = projectId;
+    setConfirmingDeleteId(null);
+  }, []);
+
+  const cancelRename = useCallback(() => {
+    setRenamingProjectId(null);
+    setRenameDraft("");
+  }, []);
+
   useEffect(() => {
     if (!open) {
+      restoreDeleteFocusIdRef.current = null;
       setConfirmingDeleteId(null);
       setRenamingProjectId(null);
       setRenameDraft("");
@@ -168,19 +228,29 @@ export function ProjectsDrawer({
   }, [open]);
 
   useEffect(() => {
-    if (!confirmingDeleteId) return;
-    const timer = setTimeout(() => setConfirmingDeleteId(null), 5000);
-    return () => clearTimeout(timer);
-  }, [confirmingDeleteId]);
+    if (!open) return;
+    if (confirmingDeleteId) {
+      restoreDeleteFocusIdRef.current = null;
+      confirmCancelBtnRef.current?.focus();
+      return;
+    }
+    const restoreId = restoreDeleteFocusIdRef.current;
+    if (restoreId) {
+      restoreDeleteFocusIdRef.current = null;
+      deleteBtnRefs.current.get(restoreId)?.focus();
+    }
+  }, [open, confirmingDeleteId]);
 
   useEffect(() => {
     if (disabled) {
+      restoreDeleteFocusIdRef.current = null;
       setConfirmingDeleteId(null);
       setRenamingProjectId(null);
       setRenameDraft("");
       return;
     }
     if (confirmingDeleteId && !projects.some(project => project.id === confirmingDeleteId)) {
+      restoreDeleteFocusIdRef.current = null;
       setConfirmingDeleteId(null);
     }
     if (renamingProjectId && !projects.some(project => project.id === renamingProjectId)) {
@@ -201,24 +271,18 @@ export function ProjectsDrawer({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        if (renamingProjectId !== null) {
-          setRenamingProjectId(null);
-          setRenameDraft("");
-          return;
-        }
-        onClose();
-        return;
-      }
-      if (e.key === "Tab") {
-        trapFocusOnTab(e, drawerRef.current);
-      }
+      handleProjectsDrawerKeyDown(e, {
+        renamingProjectId,
+        onCancelRename: cancelRename,
+        confirmingDeleteId,
+        onCancelDelete: cancelDeleteConfirmation,
+        onClose,
+        container: drawerRef.current
+      });
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose, renamingProjectId]);
+  }, [open, renamingProjectId, cancelRename, confirmingDeleteId, cancelDeleteConfirmation, onClose]);
 
   if (!open) return null;
 
@@ -226,11 +290,6 @@ export function ProjectsDrawer({
     setConfirmingDeleteId(null);
     setRenamingProjectId(project.id);
     setRenameDraft(project.fileName);
-  };
-
-  const cancelRename = () => {
-    setRenamingProjectId(null);
-    setRenameDraft("");
   };
 
   const commitRename = async (project: SessionSummary) => {
@@ -385,6 +444,56 @@ export function ProjectsDrawer({
           </div>
         </div>
 
+        {deletedProjectName && (
+          <div
+            className="projects-undo-banner"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            <div className="undo-toast-msg">
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+              </svg>
+              <span className="undo-toast-name">
+                Deleted <strong>{deletedProjectName}</strong>
+              </span>
+            </div>
+            <div className="undo-toast-actions">
+              <button
+                type="button"
+                className="undo-toast-btn"
+                onClick={() => {
+                  onUndoDeleteProject?.();
+                  closeBtnRef.current?.focus();
+                }}
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                className="undo-toast-dismiss-btn"
+                onClick={() => {
+                  onDismissDeleteUndo?.();
+                  closeBtnRef.current?.focus();
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="projects-drawer-list">
           {projects.length === 0 ? (
             <div className="projects-empty">
@@ -526,6 +635,7 @@ export function ProjectsDrawer({
                           type="button"
                           className="project-confirm-delete-btn"
                           onClick={() => {
+                            restoreDeleteFocusIdRef.current = null;
                             setConfirmingDeleteId(null);
                             onDeleteProject(project.id);
                           }}
@@ -534,9 +644,10 @@ export function ProjectsDrawer({
                           Confirm delete
                         </button>
                         <button
+                          ref={confirmCancelBtnRef}
                           type="button"
                           className="project-confirm-cancel-btn"
-                          onClick={() => setConfirmingDeleteId(null)}
+                          onClick={() => cancelDeleteConfirmation(project.id)}
                         >
                           Cancel
                         </button>
@@ -572,6 +683,13 @@ export function ProjectsDrawer({
                         Export .kroma
                       </button>
                       <button
+                        ref={el => {
+                          if (el) {
+                            deleteBtnRefs.current.set(project.id, el);
+                          } else {
+                            deleteBtnRefs.current.delete(project.id);
+                          }
+                        }}
                         type="button"
                         className="project-delete-btn"
                         onClick={() => {

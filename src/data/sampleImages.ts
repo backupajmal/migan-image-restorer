@@ -1,4 +1,5 @@
 import type { WorkspaceTab } from "../types/document";
+import { isAllowedRasterImageMimeType, normalizeImageMimeType } from "../utils/fileImport";
 
 export interface SampleImage {
   id: string;
@@ -20,16 +21,6 @@ export const SAMPLE_IMAGES: readonly SampleImage[] = [
     src: "./samples/remove-sign.webp",
     mimeType: "image/webp",
     license: "CC0",
-    workspace: "restore"
-  },
-  {
-    id: "repair-photo",
-    label: "Repair photo",
-    alt: "Vintage archival family portrait photograph",
-    fileName: "sample-repair-photo.webp",
-    src: "./samples/repair-photo.webp",
-    mimeType: "image/webp",
-    license: "Public Domain (CC0)",
     workspace: "restore"
   },
   {
@@ -92,6 +83,9 @@ export async function fetchSampleAsFile(
     throw new Error(`Sample "${sample.label}" is empty.`);
   }
 
-  const resolvedType = blob.type && blob.type.startsWith("image/") ? blob.type : sample.mimeType;
+  const resolvedType =
+    blob.type && isAllowedRasterImageMimeType(blob.type)
+      ? normalizeImageMimeType(blob.type)
+      : sample.mimeType;
   return new File([blob], sample.fileName, { type: resolvedType });
 }

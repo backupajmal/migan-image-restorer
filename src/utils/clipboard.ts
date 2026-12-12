@@ -1,3 +1,4 @@
+import { isAllowedRasterImageMimeType, normalizeImageMimeType } from "./fileImport";
 import { formatPrimaryShortcut, type NavigatorPlatformLike } from "./platform";
 
 export type ClipboardErrorCode =
@@ -6,7 +7,8 @@ export type ClipboardErrorCode =
   | "no-image"
   | "encode-failed"
   | "read-failed"
-  | "write-failed";
+  | "write-failed"
+  | "fetch-failed";
 
 export class ClipboardError extends Error {
   readonly code: ClipboardErrorCode;
@@ -44,13 +46,14 @@ export interface ClipboardEventLike {
       getAsFile(): File | null;
     }>;
     files?: ArrayLike<File>;
+    getData?: (format: string) => string;
   } | null;
 }
 
 const PREFERRED_IMAGE_TYPES = ["image/png", "image/webp", "image/jpeg", "image/bmp", "image/gif"];
 
 function mimeToExtension(mimeType: string): string {
-  const normalized = mimeType.toLowerCase().split(";")[0].trim();
+  const normalized = normalizeImageMimeType(mimeType);
   switch (normalized) {
     case "image/jpeg":
     case "image/jpg":
@@ -61,6 +64,8 @@ function mimeToExtension(mimeType: string): string {
       return "bmp";
     case "image/gif":
       return "gif";
+    case "image/avif":
+      return "avif";
     case "image/png":
     default:
       return "png";
@@ -118,10 +123,13 @@ export function extractImageFromClipboardEvent(event: ClipboardEventLike): File 
   if (data.items) {
     for (let i = 0; i < data.items.length; i++) {
       const item = data.items[i];
-      if (item.kind === "file" && item.type.startsWith("image/")) {
+      if (item.kind === "file" && isAllowedRasterImageMimeType(item.type)) {
         const file = item.getAsFile();
         if (file) {
-          return ensureNamedImageFile(file, item.type, file.name);
+          if (file.type.trim().length > 0 && !isAllowedRasterImageMimeType(file.type)) {
+            continue;
+          }
+          return ensureNamedImageFile(file, normalizeImageMimeType(item.type), file.name);
         }
       }
     }
@@ -130,8 +138,8 @@ export function extractImageFromClipboardEvent(event: ClipboardEventLike): File 
   if (data.files) {
     for (let i = 0; i < data.files.length; i++) {
       const file = data.files[i];
-      if (file.type.startsWith("image/")) {
-        return ensureNamedImageFile(file, file.type, file.name);
+      if (isAllowedRasterImageMimeType(file.type)) {
+        return ensureNamedImageFile(file, normalizeImageMimeType(file.type), file.name);
       }
     }
   }
@@ -139,8 +147,101 @@ export function extractImageFromClipboardEvent(event: ClipboardEventLike): File 
   return null;
 }
 
+function parseHttpsUrl(raw: string, isUriList = false): string | null {
+  if (!raw) return null;
+  let candidate = "";
+  if (isUriList) {
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      candidate = trimmed;
+      break;
+    }
+  } else {
+    candidate = raw.trim();
+  }
+
+  if (!candidate || /\s/.test(candidate)) return null;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:" || !parsed.hostname) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function filenameFromImageUrl(rawUrl: string, mimeType: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const segment = decodeURIComponent(parsed.pathname.split("/").pop() ?? "").trim();
+    if (segment && !segment.includes("/") && !segment.includes("\\")) {
+      return segment;
+    }
+  } catch {
+    // Fall through to generated filename.
+  }
+  return `pasted-image.${mimeToExtension(mimeType)}`;
+}
+
+export function extractImageUrlFromClipboardEvent(event: ClipboardEventLike): string | null {
+  const data = event.clipboardData;
+  if (!data || typeof data.getData !== "function") return null;
+
+  const uriList = data.getData("text/uri-list");
+  const fromUriList = parseHttpsUrl(uriList, true);
+  if (fromUriList) return fromUriList;
+
+  const plainText = data.getData("text/plain");
+  return parseHttpsUrl(plainText, false);
+}
+
+export async function fetchImageFromUrl(
+  rawUrl: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<File> {
+  const validUrl = parseHttpsUrl(rawUrl, false);
+  if (!validUrl) {
+    throw new ClipboardError(
+      "no-image",
+      "Only https:// image URLs can be pasted. Copy the image directly or paste an https:// URL."
+    );
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl(validUrl, { mode: "cors" });
+  } catch {
+    throw new ClipboardError(
+      "fetch-failed",
+      "Could not load image from URL (blocked by CORS or network error). Copy or save the image directly instead."
+    );
+  }
+
+  if (!response.ok) {
+    throw new ClipboardError(
+      "fetch-failed",
+      `Could not load image from URL (HTTP ${response.status}). Copy or save the image directly instead.`
+    );
+  }
+
+  const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (!contentType.startsWith("image/")) {
+    throw new ClipboardError(
+      "no-image",
+      "The pasted URL did not return an image. Copy the image directly or paste a direct image URL."
+    );
+  }
+
+  const blob = await response.blob();
+  const fileName = filenameFromImageUrl(validUrl, contentType);
+  return ensureNamedImageFile(blob, contentType, fileName);
+}
+
 export async function readImageFromClipboard(
-  nav: NavigatorClipboardLike | undefined = getDefaultNavigator()
+  nav: NavigatorClipboardLike | undefined = getDefaultNavigator(),
+  fetchImpl: typeof fetch = fetch
 ): Promise<File> {
   const pasteShortcut = formatPrimaryShortcut("V", nav);
   if (!canReadClipboardImage(nav)) {
@@ -153,13 +254,34 @@ export async function readImageFromClipboard(
   try {
     const items = await nav!.clipboard!.read!();
     for (const item of items) {
-      const imageTypes = item.types.filter(t => t.startsWith("image/"));
+      const imageTypes = item.types.filter(isAllowedRasterImageMimeType);
       if (imageTypes.length === 0) continue;
 
-      const chosenType =
-        PREFERRED_IMAGE_TYPES.find(t => imageTypes.includes(t)) ?? imageTypes[0];
+      let chosenType = imageTypes[0];
+      for (const preferred of PREFERRED_IMAGE_TYPES) {
+        const match = imageTypes.find(t => normalizeImageMimeType(t) === preferred);
+        if (match) {
+          chosenType = match;
+          break;
+        }
+      }
       const blob = await item.getType(chosenType);
-      return ensureNamedImageFile(blob, chosenType);
+      if (blob.type.trim().length > 0 && !isAllowedRasterImageMimeType(blob.type)) {
+        continue;
+      }
+      return ensureNamedImageFile(blob, normalizeImageMimeType(chosenType));
+    }
+
+    for (const item of items) {
+      for (const textType of ["text/uri-list", "text/plain"] as const) {
+        if (!item.types.includes(textType)) continue;
+        const blob = await item.getType(textType);
+        const text = await blob.text();
+        const url = parseHttpsUrl(text, textType === "text/uri-list");
+        if (url) {
+          return await fetchImageFromUrl(url, fetchImpl);
+        }
+      }
     }
 
     throw new ClipboardError("no-image", "No image found on the clipboard.");
