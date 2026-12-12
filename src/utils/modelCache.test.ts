@@ -3,7 +3,9 @@ import modelManifest from "../models/manifest.json";
 import {
   clearAllCachedModels,
   deleteCachedModel,
+  formatApproxCacheSize,
   formatCacheSize,
+  getRemainingDownloadBytes,
   inspectModelCache,
   MODEL_CACHE_NAME,
   MODEL_CATALOG,
@@ -17,6 +19,41 @@ describe("formatCacheSize", () => {
     expect(formatCacheSize(2048)).toBe("2.0 KB");
     expect(formatCacheSize(1_659_067)).toBe("1.6 MB");
     expect(formatCacheSize(28_079_181)).toBe("26.8 MB");
+  });
+});
+
+describe("formatApproxCacheSize and getRemainingDownloadBytes", () => {
+  it("formats approximate download sizes cleanly", () => {
+    expect(formatApproxCacheSize(0)).toBe("0 B");
+    expect(formatApproxCacheSize(512)).toBe("~512 B");
+    expect(formatApproxCacheSize(232_589)).toBe("~227.1 KB");
+    expect(formatApproxCacheSize(1_659_067)).toBe("~1.6 MB");
+    expect(formatApproxCacheSize(235_848_063)).toBe("~225 MB");
+    expect(formatApproxCacheSize(308_242_449)).toBe("~294 MB");
+  });
+
+  it("sums maxBytes only for uncached entries", () => {
+    const entries = MODEL_CATALOG_LIST.map(entry => ({
+      cached: entry.key === "migan" || entry.key === "cutout",
+      maxBytes: entry.maxBytes
+    }));
+    const expected = MODEL_CATALOG_LIST
+      .filter(entry => entry.key !== "migan" && entry.key !== "cutout")
+      .reduce((sum, entry) => sum + entry.maxBytes, 0);
+    expect(getRemainingDownloadBytes(entries)).toBe(expected);
+    expect(formatApproxCacheSize(getRemainingDownloadBytes(entries))).toBe("~354 MB");
+  });
+
+  it("uses plain-language names and descriptions for all 10 catalog entries while preserving cache key", () => {
+    expect(MODEL_CACHE_NAME).toBe("migan-model-v2");
+    const forbiddenAcronyms = /\b(ORMBG|RealPLKSR|YuNet|SlimSAM|ClearReality|CodeFormer|SPAN)\b/;
+    for (const entry of MODEL_CATALOG_LIST) {
+      expect(entry.name.trim().length).toBeGreaterThan(0);
+      expect(entry.description.trim().length).toBeGreaterThan(0);
+      expect(entry.name).not.toMatch(forbiddenAcronyms);
+      expect(entry.description).not.toMatch(forbiddenAcronyms);
+      expect(entry.maxBytes).toBeGreaterThan(0);
+    }
   });
 });
 
@@ -36,7 +73,8 @@ describe("modelCache Cache Storage helpers", () => {
       "faceDetect",
       "faceRestore",
       "samEncoder",
-      "samDecoder"
+      "samDecoder",
+      "colorize"
     ];
     expect(MODEL_CATALOG_LIST.map(e => e.key)).toEqual(expectedKeys);
     expect(MODEL_CATALOG_LIST.map(e => e.key).sort()).toEqual(Object.keys(modelManifest).sort());
@@ -45,6 +83,10 @@ describe("modelCache Cache Storage helpers", () => {
       expect(entry.url).toBe(manifestEntry.url);
       expect(entry.localFile).toBe(manifestEntry.localFile);
       expect(entry.sha256).toBe(manifestEntry.sha256);
+      expect(entry.displayName.trim().length).toBeGreaterThan(0);
+      expect(entry.taskSummary.trim().length).toBeGreaterThan(10);
+      expect(entry.technicalName.trim().length).toBeGreaterThan(0);
+      expect(entry.displayName).not.toMatch(/MI-GAN|SPAN|ClearReality|ORMBG|RealPLKSR|YuNet|CodeFormer|SlimSAM/);
     }
   });
 
@@ -62,9 +104,12 @@ describe("modelCache Cache Storage helpers", () => {
       "faceDetect",
       "faceRestore",
       "samEncoder",
-      "samDecoder"
+      "samDecoder",
+      "colorize"
     ]);
     expect(result.entries.every(e => !e.cached)).toBe(true);
+    expect(result.entries.every(e => e.maxBytes === MODEL_CATALOG[e.key].maxBytes)).toBe(true);
+    expect(result.entries.every(e => e.description === MODEL_CATALOG[e.key].description)).toBe(true);
     expect(MODEL_CATALOG.samEncoder.maxBytes + MODEL_CATALOG.samDecoder.maxBytes).toBeLessThan(45 * 1024 * 1024);
   });
 
@@ -119,7 +164,7 @@ describe("modelCache Cache Storage helpers", () => {
 
     const initial = await inspectModelCache();
     expect(initial.supported).toBe(true);
-    expect(initial.entries).toHaveLength(9);
+    expect(initial.entries).toHaveLength(10);
     expect(initial.totalCachedBytes).toBe(
       1024 * 1024 + 512 * 1024 + 256 * 1024 + 64 * 1024 + 2 * 1024 * 1024
     );

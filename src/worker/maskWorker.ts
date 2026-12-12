@@ -1,9 +1,12 @@
 import type { MorphOp } from "../types/document";
+import { detectDustAndScratches, type DefectPolarity } from "../utils/defectDetection";
 import type { Rect } from "../utils/maskRoi";
 import {
   applyMorphToRoiRgba,
   computeColorRangeMask,
-  computeFloodFillMask
+  computeFloodFillMask,
+  createFloodFillScratch,
+  type FloodFillScratch
 } from "../utils/maskSelection";
 
 export type MaskWorkerRequest =
@@ -34,6 +37,16 @@ export type MaskWorkerRequest =
       tolerance: number;
     }
   | {
+      type: "detectDefects";
+      requestId: number;
+      imageVersion: number;
+      polarity: DefectPolarity;
+      sensitivity: number;
+      maxSize: number;
+      scratchBoost: boolean;
+      scopeRect?: Rect | null;
+    }
+  | {
       type: "morph";
       requestId: number;
       roiRgba: ArrayBuffer;
@@ -48,6 +61,7 @@ export type MaskWorkerResponse =
       requestId: number;
       rect: Rect | null;
       data: ArrayBuffer | null;
+      regionCount?: number;
     }
   | {
       type: "morphResult";
@@ -74,26 +88,35 @@ export type MaskWorkerPostMessage = (msg: MaskWorkerResponse, transfer?: Transfe
 
 export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
   let cachedImage: CachedSourceImage | null = null;
+  let floodFillScratch: FloodFillScratch | null = null;
 
   return (event: MessageEvent<MaskWorkerRequest>) => {
     const msg = event.data;
     try {
       if (msg.type === "setSourceImage") {
+        const dimensionsChanged =
+          !cachedImage ||
+          cachedImage.width !== msg.width ||
+          cachedImage.height !== msg.height;
         cachedImage = {
           imageVersion: msg.imageVersion,
           rgba: new Uint8ClampedArray(msg.imageRgba),
           width: msg.width,
           height: msg.height
         };
+        if (dimensionsChanged || !floodFillScratch) {
+          floodFillScratch = createFloodFillScratch(msg.width * msg.height);
+        }
         return;
       }
 
       if (msg.type === "clearSourceImage") {
         cachedImage = null;
+        floodFillScratch = null;
         return;
       }
 
-      if (msg.type === "floodFill" || msg.type === "colorRange") {
+      if (msg.type === "floodFill" || msg.type === "colorRange" || msg.type === "detectDefects") {
         if (!cachedImage || cachedImage.imageVersion !== msg.imageVersion) {
           postMessage({
             type: "error",
@@ -106,6 +129,46 @@ export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
           return;
         }
 
+        if (msg.type === "detectDefects") {
+          const { patch, regionCount } = detectDustAndScratches(
+            cachedImage.rgba,
+            cachedImage.width,
+            cachedImage.height,
+            {
+              polarity: msg.polarity,
+              sensitivity: msg.sensitivity,
+              maxSize: msg.maxSize,
+              scratchBoost: msg.scratchBoost,
+              scopeRect: msg.scopeRect
+            }
+          );
+          if (patch) {
+            postMessage(
+              {
+                type: "patchResult",
+                requestId: msg.requestId,
+                rect: patch.rect,
+                data: patch.data.buffer,
+                regionCount
+              },
+              [patch.data.buffer]
+            );
+          } else {
+            postMessage({
+              type: "patchResult",
+              requestId: msg.requestId,
+              rect: null,
+              data: null,
+              regionCount: 0
+            });
+          }
+          return;
+        }
+
+        if (msg.type === "floodFill" && !floodFillScratch) {
+          floodFillScratch = createFloodFillScratch(cachedImage.width * cachedImage.height);
+        }
+
         const patch =
           msg.type === "floodFill"
             ? computeFloodFillMask(
@@ -114,7 +177,8 @@ export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
                 cachedImage.height,
                 msg.seedX,
                 msg.seedY,
-                msg.tolerance
+                msg.tolerance,
+                floodFillScratch ?? undefined
               )
             : computeColorRangeMask(
                 cachedImage.rgba,

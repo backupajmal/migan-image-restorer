@@ -1,0 +1,230 @@
+import { readFileSync } from "node:fs";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { createBatchEnhanceStep, DEFAULT_BATCH_RECIPE, type BatchQueueItem, type BatchRecipe } from "../utils/batchRunner";
+import { BatchWorkspace } from "./BatchWorkspace";
+
+function makeItem(id: string, name: string, status: BatchQueueItem["status"]): BatchQueueItem {
+  const file = new File(["img"], name, { type: "image/png" });
+  return {
+    id,
+    file,
+    name,
+    fileSize: file.size,
+    width: 100,
+    height: 100,
+    thumbnailUrl: `blob:${id}`,
+    status,
+    progress: status === "processing" ? 40 : status === "done" ? 100 : 0,
+    stageLabel: status,
+    ...(status === "done"
+      ? {
+          outputBlob: new Blob(["out"], { type: "image/png" }),
+          outputName: name,
+          outputThumbnailUrl: `blob:out-${id}`
+        }
+      : {}),
+    ...(status === "error" ? { error: "Decode failed" } : {})
+  };
+}
+
+function renderWorkspace(
+  items: BatchQueueItem[],
+  overrides: { running?: boolean; busy?: boolean } = {}
+): string {
+  return renderToStaticMarkup(
+    <BatchWorkspace
+      items={items}
+      recipe={DEFAULT_BATCH_RECIPE}
+      presets={[]}
+      activePresetId=""
+      colorPresets={[]}
+      lutLibrary={[]}
+      onExportRecipeBundle={async () => {}}
+      onImportRecipeBundle={async () => {}}
+      onImportLutFile={async () => {}}
+      engine="wasm"
+      running={overrides.running ?? false}
+      busy={overrides.busy ?? false}
+      zipping={false}
+      progressPct={null}
+      etaLabel={null}
+      onAddFiles={() => {}}
+      onRemoveItem={() => {}}
+      onRetryItem={() => {}}
+      onRetryFailed={() => {}}
+      onOpenInStudio={() => {}}
+      onPreviewItem={async () => false}
+      onClearQueue={() => {}}
+      onRecipeChange={() => {}}
+      onSelectPreset={() => {}}
+      onSavePreset={() => {}}
+      onDeletePreset={() => {}}
+      onDownloadItem={() => {}}
+      onRunBatch={() => {}}
+      onCancelBatch={() => {}}
+      onDownloadZip={() => {}}
+      onOpenFilePicker={() => {}}
+    />
+  );
+}
+
+describe("BatchWorkspace Studio handoff and bulk retry", () => {
+  it("renders Open in Studio on every non-processing row and omits it on processing rows", () => {
+    const html = renderWorkspace([
+      makeItem("1", "done.png", "done"),
+      makeItem("2", "queued.png", "queued"),
+      makeItem("3", "failed.png", "error"),
+      makeItem("4", "cancelled.png", "cancelled"),
+      makeItem("5", "active.png", "processing")
+    ]);
+
+    expect(html).toContain('aria-label="Open done.png in Studio"');
+    expect(html).toContain('aria-label="Open queued.png in Studio"');
+    expect(html).toContain('aria-label="Open failed.png in Studio"');
+    expect(html).toContain('aria-label="Open cancelled.png in Studio"');
+    expect(html).not.toContain('aria-label="Open active.png in Studio"');
+  });
+
+  it("renders Retry failed (N) whenever failedCount > 0 and omits it when failedCount === 0", () => {
+    const htmlWithFailed = renderWorkspace([
+      makeItem("1", "a.png", "error"),
+      makeItem("2", "b.png", "error"),
+      makeItem("3", "c.png", "done")
+    ]);
+    expect(htmlWithFailed).toContain("Retry failed (2)");
+
+    const htmlWithoutFailed = renderWorkspace([
+      makeItem("1", "c.png", "done"),
+      makeItem("2", "d.png", "queued")
+    ]);
+    expect(htmlWithoutFailed).not.toContain("Retry failed");
+  });
+
+  it("disables Open in Studio and Retry failed while batch running or Studio inference is busy", () => {
+    const items = [makeItem("1", "failed.png", "error")];
+
+    for (const flags of [{ running: true, busy: false }, { running: false, busy: true }]) {
+      const html = renderWorkspace(items, flags);
+      const retryFailedTag = html.match(/<button\b[^>]*class="[^"]*\bbatch-retry-failed-btn\b[^"]*"[^>]*>/);
+      const studioTag = html.match(/<button\b[^>]*class="[^"]*\bbatch-studio-btn\b[^"]*"[^>]*>/);
+      expect(retryFailedTag?.[0]).toContain("disabled");
+      expect(studioTag?.[0]).toContain("disabled");
+    }
+  });
+});
+
+const styleCss = readFileSync(new URL("../style.css", import.meta.url), "utf8");
+
+function extractCssRule(css: string, selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+  if (!match) {
+    throw new Error(`Missing CSS rule for selector: ${selector}`);
+  }
+  return match[1];
+}
+
+describe("BatchWorkspace step button target size and responsive wrapping", () => {
+  it("applies --target-min-size (24px default, 28px coarse) to .batch-step-icon-btn", () => {
+    expect(styleCss).toMatch(/--target-min-size\s*:\s*24px/);
+    expect(styleCss).toMatch(
+      /@media\s*\(\s*pointer\s*:\s*coarse\s*\)\s*\{[\s\S]*?:root\s*\{[\s\S]*?--target-min-size\s*:\s*28px/
+    );
+
+    const iconBtnRule = extractCssRule(styleCss, ".batch-step-icon-btn");
+    expect(iconBtnRule).toMatch(/min-width\s*:\s*var\(--target-min-size\)/);
+    expect(iconBtnRule).toMatch(/min-height\s*:\s*var\(--target-min-size\)/);
+    expect(iconBtnRule).not.toMatch(/(^|;)\s*width\s*:\s*20px/);
+    expect(iconBtnRule).not.toMatch(/(^|;)\s*height\s*:\s*20px/);
+  });
+
+  it("configures responsive flex wrapping and spacing on .batch-step-row and .batch-logo-chip", () => {
+    const stepRowRule = extractCssRule(styleCss, ".batch-step-row");
+    expect(stepRowRule).toMatch(/flex-wrap\s*:\s*wrap/);
+    expect(stepRowRule).toMatch(/row-gap\s*:\s*4px/);
+
+    const titleBtnRule = extractCssRule(styleCss, ".batch-step-title-btn");
+    expect(titleBtnRule).toMatch(/flex\s*:\s*1\s+1\s+110px/);
+    expect(titleBtnRule).toMatch(/min-height\s*:\s*var\(--target-min-size\)/);
+
+    const actionsRule = extractCssRule(styleCss, ".batch-step-actions");
+    expect(actionsRule).toMatch(/gap\s*:\s*4px/);
+    expect(actionsRule).toMatch(/margin-left\s*:\s*auto/);
+
+    const logoChipRule = extractCssRule(styleCss, ".batch-logo-chip");
+    expect(logoChipRule).toMatch(/flex-wrap\s*:\s*wrap/);
+
+    const logoChipActionsRule = extractCssRule(styleCss, ".batch-logo-chip-actions");
+    expect(logoChipActionsRule).toMatch(/margin-left\s*:\s*auto/);
+  });
+
+  it("renders enhancement step action buttons and watermark logo clear button with .batch-step-icon-btn", () => {
+    const recipe: BatchRecipe = {
+      ...DEFAULT_BATCH_RECIPE,
+      enhancement: {
+        enabled: true,
+        steps: [
+          createBatchEnhanceStep("span4x", { id: "step-upscale" }),
+          createBatchEnhanceStep("denoise", { id: "step-denoise" })
+        ]
+      },
+      watermark: {
+        ...DEFAULT_BATCH_RECIPE.watermark,
+        enabled: true,
+        kind: "logo",
+        logoDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+        logoName: "company-watermark-logo-very-long-filename.png"
+      }
+    };
+
+    const html = renderToStaticMarkup(
+      <BatchWorkspace
+        items={[]}
+        recipe={recipe}
+        presets={[]}
+        activePresetId=""
+        colorPresets={[]}
+        lutLibrary={[]}
+        onExportRecipeBundle={async () => {}}
+        onImportRecipeBundle={async () => {}}
+        onImportLutFile={async () => {}}
+        engine="wasm"
+        running={false}
+        busy={false}
+        zipping={false}
+        progressPct={null}
+        etaLabel={null}
+        onAddFiles={() => {}}
+        onRemoveItem={() => {}}
+        onRetryItem={() => {}}
+        onRetryFailed={() => {}}
+        onOpenInStudio={() => {}}
+        onPreviewItem={async () => false}
+        onClearQueue={() => {}}
+        onRecipeChange={() => {}}
+        onSelectPreset={() => {}}
+        onSavePreset={() => {}}
+        onDeletePreset={() => {}}
+        onDownloadItem={() => {}}
+        onRunBatch={() => {}}
+        onCancelBatch={() => {}}
+        onDownloadZip={() => {}}
+        onOpenFilePicker={() => {}}
+      />
+    );
+
+    expect(html).toContain('class="batch-step-row"');
+    expect(html).toContain('class="batch-step-actions"');
+    expect(html).toContain('aria-label="Move step 1 up"');
+    expect(html).toContain('aria-label="Move step 1 down"');
+    expect(html).toContain('aria-label="Remove step 1"');
+    expect(html).toContain('class="batch-logo-chip"');
+    expect(html).toContain('class="batch-logo-chip-actions"');
+    expect(html).toContain('aria-label="Clear watermark logo"');
+
+    const iconBtnMatches = html.match(/class="batch-step-icon-btn(?:\s+danger)?"/g) ?? [];
+    // 2 enhancement steps * 3 action buttons + 1 watermark logo clear button = 7
+    expect(iconBtnMatches).toHaveLength(7);
+  });
+});

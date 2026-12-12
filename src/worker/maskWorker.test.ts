@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MorphOp } from "../types/document";
+import { detectDustAndScratches } from "../utils/defectDetection";
 import {
   applyMorphToMaskRgba,
   computeColorRangeMask,
@@ -90,6 +91,106 @@ describe("maskWorker cached source image protocol", () => {
       expect(rangeRes.requestId).toBe(11);
       expect(rangeRes.rect).toEqual(rangeExpected!.rect);
       expect(new Uint8Array(rangeRes.data!)).toEqual(rangeExpected!.data);
+    }
+  });
+
+  it("produces identical floodFill results across repeated calls, dimension changes, and clearSourceImage with zero stale scratch pixels", () => {
+    const responses: MaskWorkerResponse[] = [];
+    const handler = createMaskWorkerHandler(msg => responses.push(msg));
+
+    const imgA = makeGradientRgba(64, 48);
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 1,
+      imageRgba: imgA.slice().buffer,
+      width: 64,
+      height: 48
+    });
+
+    const queriesA = [
+      { requestId: 1, seedX: 32, seedY: 24, tolerance: 50 },
+      { requestId: 2, seedX: 32, seedY: 24, tolerance: 12 },
+      { requestId: 3, seedX: 0, seedY: 0, tolerance: 20 },
+      { requestId: 4, seedX: 63, seedY: 47, tolerance: 30 }
+    ];
+
+    for (const q of queriesA) {
+      dispatchMessage(handler, {
+        type: "floodFill",
+        imageVersion: 1,
+        ...q
+      });
+    }
+
+    // Reload a smaller image (dimension change reallocates scratch)
+    const imgB = makeGradientRgba(24, 20);
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 2,
+      imageRgba: imgB.slice().buffer,
+      width: 24,
+      height: 20
+    });
+
+    dispatchMessage(handler, {
+      type: "floodFill",
+      requestId: 5,
+      imageVersion: 2,
+      seedX: 12,
+      seedY: 10,
+      tolerance: 25
+    });
+
+    // Clear source image (releases scratch) and reload a larger image
+    dispatchMessage(handler, { type: "clearSourceImage" });
+    const imgC = makeGradientRgba(80, 60);
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 3,
+      imageRgba: imgC.slice().buffer,
+      width: 80,
+      height: 60
+    });
+
+    dispatchMessage(handler, {
+      type: "floodFill",
+      requestId: 6,
+      imageVersion: 3,
+      seedX: 40,
+      seedY: 30,
+      tolerance: 40
+    });
+
+    expect(responses).toHaveLength(6);
+
+    for (let i = 0; i < queriesA.length; i++) {
+      const q = queriesA[i];
+      const expected = computeFloodFillMask(imgA, 64, 48, q.seedX, q.seedY, q.tolerance)!;
+      const res = responses[i];
+      expect(res.type).toBe("patchResult");
+      if (res.type === "patchResult") {
+        expect(res.requestId).toBe(q.requestId);
+        expect(res.rect).toEqual(expected.rect);
+        expect(new Uint8Array(res.data!)).toEqual(expected.data);
+      }
+    }
+
+    const expectedB = computeFloodFillMask(imgB, 24, 20, 12, 10, 25)!;
+    const resB = responses[4];
+    expect(resB.type).toBe("patchResult");
+    if (resB.type === "patchResult") {
+      expect(resB.requestId).toBe(5);
+      expect(resB.rect).toEqual(expectedB.rect);
+      expect(new Uint8Array(resB.data!)).toEqual(expectedB.data);
+    }
+
+    const expectedC = computeFloodFillMask(imgC, 80, 60, 40, 30, 40)!;
+    const resC = responses[5];
+    expect(resC.type).toBe("patchResult");
+    if (resC.type === "patchResult") {
+      expect(resC.requestId).toBe(6);
+      expect(resC.rect).toEqual(expectedC.rect);
+      expect(new Uint8Array(resC.data!)).toEqual(expectedC.data);
     }
   });
 
@@ -334,6 +435,102 @@ describe("maskWorker ROI-cropped morph protocol", () => {
         expect(new Uint8ClampedArray(msg.rgba)).toEqual(expectedRoi);
         expect(msg.nextBounds).toEqual(computeMaskBoundsFromRgba(expectedFull.rgba, width, height));
       }
+    }
+  });
+});
+
+describe("maskWorker detectDefects protocol", () => {
+  function makeSpeckledRgba(width: number, height: number): Uint8ClampedArray {
+    const buf = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0; i < width * height; i++) {
+      const off = i * 4;
+      buf[off] = 110;
+      buf[off + 1] = 110;
+      buf[off + 2] = 110;
+      buf[off + 3] = 255;
+    }
+    // Bright speck
+    for (let y = 12; y < 15; y++) {
+      for (let x = 14; x < 17; x++) {
+        const off = (y * width + x) * 4;
+        buf[off] = 245;
+        buf[off + 1] = 245;
+        buf[off + 2] = 245;
+      }
+    }
+    // Dark speck
+    for (let y = 36; y < 39; y++) {
+      for (let x = 42; x < 45; x++) {
+        const off = (y * width + x) * 4;
+        buf[off] = 15;
+        buf[off + 1] = 15;
+        buf[off + 2] = 15;
+      }
+    }
+    return buf;
+  }
+
+  it("handles detectDefects from cached image with transferable patchResult and regionCount, and recovers after IMAGE_VERSION_MISMATCH", () => {
+    const responses: Array<{ msg: MaskWorkerResponse; transfer?: Transferable[] }> = [];
+    const handler = createMaskWorkerHandler((msg, transfer) => responses.push({ msg, transfer }));
+
+    const width = 64;
+    const height = 64;
+    const rgba = makeSpeckledRgba(width, height);
+
+    // Request before setSourceImage -> IMAGE_VERSION_MISMATCH
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 201,
+      imageVersion: 3,
+      polarity: "both",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: true
+    });
+
+    expect(responses).toHaveLength(1);
+    expect(responses[0].msg.type).toBe("error");
+    if (responses[0].msg.type === "error") {
+      expect(responses[0].msg.requestId).toBe(201);
+      expect(responses[0].msg.code).toBe("IMAGE_VERSION_MISMATCH");
+    }
+
+    // Recover by syncing source image and retrying
+    dispatchMessage(handler, {
+      type: "setSourceImage",
+      imageVersion: 3,
+      imageRgba: rgba.slice().buffer,
+      width,
+      height
+    });
+
+    dispatchMessage(handler, {
+      type: "detectDefects",
+      requestId: 202,
+      imageVersion: 3,
+      polarity: "both",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: true
+    });
+
+    expect(responses).toHaveLength(2);
+    const { msg, transfer } = responses[1];
+    expect(msg.type).toBe("patchResult");
+    const expected = detectDustAndScratches(rgba, width, height, {
+      polarity: "both",
+      sensitivity: 62,
+      maxSize: 6,
+      scratchBoost: true
+    });
+    if (msg.type === "patchResult") {
+      expect(msg.requestId).toBe(202);
+      expect(msg.regionCount).toBe(expected.regionCount);
+      expect(msg.regionCount).toBe(2);
+      expect(msg.rect).toEqual(expected.patch!.rect);
+      expect(new Uint8Array(msg.data!)).toEqual(expected.patch!.data);
+      expect(transfer).toEqual([msg.data]);
     }
   });
 });
