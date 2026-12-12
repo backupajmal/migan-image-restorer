@@ -1,4 +1,8 @@
 import { computeInscribedRect } from "./perspective";
+import { sampleLut3DTetrahedral, type LutReference } from "./lut3d";
+import { getCachedLut3D } from "./lutStorage";
+
+export type { LutReference };
 
 export type ResizeMode = "fit" | "fill" | "stretch";
 export type ExpandBgMode = "edge" | "solid";
@@ -184,6 +188,10 @@ export function isDefaultHsl(hsl?: HslAdjustment | null): boolean {
   return true;
 }
 
+export function isDefaultLut(lut?: LutReference): boolean {
+  return !lut || !lut.id || lut.intensity <= 0;
+}
+
 export interface AdjustmentValues {
   shadows: number; // -100..100
   highlights: number; // -100..100
@@ -203,6 +211,7 @@ export interface AdjustmentValues {
   levels?: LevelsAdjustment;
   curves?: CurvesAdjustment;
   hsl?: HslAdjustment;
+  lut?: LutReference;
 }
 
 export const DEFAULT_ADJUSTMENTS: AdjustmentValues = {
@@ -240,6 +249,7 @@ export function countModifiedAdjustments(a: AdjustmentValues): number {
   if (a.vignette !== 0) count += 1;
   if (a.blur !== 0) count += 1;
   if (a.pixelate !== 1) count += 1;
+  if (!isDefaultLut(a.lut)) count += 1;
   return count;
 }
 
@@ -262,7 +272,8 @@ export function isDefaultAdjustments(a: AdjustmentValues): boolean {
     a.pixelate === 1 &&
     isDefaultLevels(a.levels) &&
     isDefaultCurves(a.curves) &&
-    isDefaultHsl(a.hsl)
+    isDefaultHsl(a.hsl) &&
+    isDefaultLut(a.lut)
   );
 }
 
@@ -907,6 +918,11 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
     populateHslDeltaLuts(adj.hsl);
   }
 
+  const lutRef = adj.lut;
+  const activeLut3D = lutRef && lutRef.id && lutRef.intensity > 0 ? getCachedLut3D(lutRef.id) : null;
+  const lutIntensity = activeLut3D && lutRef ? Math.max(0, Math.min(100, lutRef.intensity)) / 100 : 0;
+  const lutSampleOut: [number, number, number] = [0, 0, 0];
+
   const cx = w / 2;
   const cy = h / 2;
   const maxDist = Math.hypot(cx, cy) || 1;
@@ -1017,6 +1033,26 @@ function applyPixelAdjustmentsInto<T extends Uint8ClampedArray>(
               }
             }
           }
+        }
+      }
+
+      if (activeLut3D && lutIntensity > 0) {
+        const rn = r <= 0 ? 0 : r >= 255 ? 1 : r / 255;
+        const gn = g <= 0 ? 0 : g >= 255 ? 1 : g / 255;
+        const bn = b <= 0 ? 0 : b >= 255 ? 1 : b / 255;
+        sampleLut3DTetrahedral(activeLut3D, rn, gn, bn, lutSampleOut);
+        const lr = lutSampleOut[0] * 255;
+        const lg = lutSampleOut[1] * 255;
+        const lb = lutSampleOut[2] * 255;
+        if (lutIntensity >= 1) {
+          r = lr;
+          g = lg;
+          b = lb;
+        } else {
+          const inv = 1 - lutIntensity;
+          r = r * inv + lr * lutIntensity;
+          g = g * inv + lg * lutIntensity;
+          b = b * inv + lb * lutIntensity;
         }
       }
 
