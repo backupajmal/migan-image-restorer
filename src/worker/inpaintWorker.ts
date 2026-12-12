@@ -499,7 +499,14 @@ export async function streamDownload(
       void res.body?.cancel().catch(() => {});
       throw new Error(`Model ${label} exceeds maximum allowed size (${parsedContentLength} > ${maxBytes} bytes)`);
     }
-    const total = Number.isFinite(parsedContentLength) && parsedContentLength > 0 ? parsedContentLength : 0;
+    const rawEncoding = res.headers.get("content-encoding");
+    const hasContentEncoding = Boolean(
+      rawEncoding && rawEncoding.trim() !== "" && rawEncoding.trim().toLowerCase() !== "identity"
+    );
+    const total =
+      !hasContentEncoding && Number.isFinite(parsedContentLength) && parsedContentLength > 0
+        ? parsedContentLength
+        : 0;
 
     const reader = res.body?.getReader();
     if (!reader) {
@@ -533,7 +540,8 @@ export async function streamDownload(
       chunks.push(value);
       loaded = nextLoaded;
       if (typeof self !== "undefined" && typeof self.postMessage === "function") {
-        self.postMessage({ type: "progress", requestId, loaded, total, label });
+        const reportedTotal = total > 0 && loaded <= total ? total : 0;
+        self.postMessage({ type: "progress", requestId, loaded, total: reportedTotal, label });
       }
     }
     const merged = new Uint8Array(loaded);

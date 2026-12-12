@@ -277,6 +277,12 @@ import {
   type Quad
 } from "./utils/perspective";
 import {
+  buildUrlForState,
+  getSeoMetaForState,
+  parseUrlCommand,
+  type RouteCommand
+} from "./utils/urlCommands";
+import {
   createCustomPreset,
   deleteCustomPreset,
   exportColorPresetsBundle,
@@ -693,8 +699,13 @@ export default function App() {
   const batchRunningRef = useRef<boolean>(false);
   const handleDroppedFilesRef = useRef<(files: FileList | readonly File[] | null | undefined) => void>(() => {});
   const primaryMod = useMemo(() => getPrimaryModifierLabel(), []);
+  const initialRouteCmd = useMemo(
+    () => (typeof window !== "undefined" ? parseUrlCommand(window.location.search, window.location.hash) : null),
+    []
+  );
+  const urlSyncReadyRef = useRef(false);
 
-  const [workspace, setWorkspace] = useState<WorkspaceTab>("restore");
+  const [workspace, setWorkspace] = useState<WorkspaceTab>(initialRouteCmd?.workspace ?? "restore");
   const [stageDragOver, setStageDragOver] = useState(false);
   const [loadingSampleId, setLoadingSampleId] = useState<string | null>(null);
   const [showExport, setShowExport] = useState(false);
@@ -785,7 +796,7 @@ export default function App() {
   const [sourceMetadata, setSourceMetadata] = useState<ExtractedMetadata | null>(null);
   const [metadataPolicy, setMetadataPolicy] = useState<MetadataPolicy>(DEFAULT_METADATA_POLICY);
   const [showMetadataInspector, setShowMetadataInspector] = useState(false);
-  const [tool, setTool] = useState<Tool>("brush");
+  const [tool, setTool] = useState<Tool>(initialRouteCmd?.tool ?? "brush");
   const [retouchSettings, setRetouchSettings] = useState<Record<RetouchTool, RetouchToolSettings>>(DEFAULT_RETOUCH_SETTINGS);
   const [retouchSource, setRetouchSource] = useState<Point | null>(null);
   const [pickingRetouchSource, setPickingRetouchSource] = useState(false);
@@ -821,7 +832,7 @@ export default function App() {
   const [showMaskMore, setShowMaskMore] = useState(false);
 
   // Edit workspace states
-  const [activeEditSection, setActiveEditSection] = useState<EditSection | null>("crop");
+  const [activeEditSection, setActiveEditSection] = useState<EditSection | null>(initialRouteCmd?.editSection ?? "crop");
   const stageDragDepthRef = useRef(0);
   const [resizeW, setResizeW] = useState(0);
   const [resizeH, setResizeH] = useState(0);
@@ -854,7 +865,7 @@ export default function App() {
     height: number;
   } | null>(null);
   const [adj, setAdj] = useState<AdjustmentValues>(DEFAULT_ADJUSTMENTS);
-  const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl" | "lut">("basic");
+  const [colorTab, setColorTab] = useState<"basic" | "levels" | "curves" | "hsl" | "lut">(initialRouteCmd?.colorTab ?? "basic");
   const resetAdjSlider = useCallback((key: NumericAdjustmentKey) => {
     const defaultVal = getDefaultAdjustmentValue(key);
     setAdj(a => (a[key] === defaultVal ? a : { ...a, [key]: defaultVal }));
@@ -978,7 +989,7 @@ export default function App() {
 
   // Inference & Enhance states
   const [procRes, setProcRes] = useState<ProcRes>("2048");
-  const [enhanceMode, setEnhanceMode] = useState<EnhanceMode>("sharpen");
+  const [enhanceMode, setEnhanceMode] = useState<EnhanceMode>(initialRouteCmd?.enhanceMode ?? "sharpen");
   const [enhanceMaskOnly, setEnhanceMaskOnly] = useState(false);
   const [upscaleCustomEnabled, setUpscaleCustomEnabled] = useState(false);
   const [upscaleCustomWidthDraft, setUpscaleCustomWidthDraft] = useState("");
@@ -10148,6 +10159,125 @@ export default function App() {
   };
   handleBackToEditorRef.current = handleBackToEditor;
 
+  const goHome = useCallback(() => {
+    if (busyRef.current || batchRunningRef.current || prefetchingModel) return;
+    if (docRef.current && docStatesRef.current.length > 0 && !deletedActiveProjectRef.current) {
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      const seq = ++autosaveSeqRef.current;
+      void persistActiveSession(seq);
+    }
+    disposePreviewContext();
+    disposeCutoutPreviewContext();
+    docRef.current = null;
+    docStatesRef.current = [];
+    docStateIdxRef.current = -1;
+    setActiveProjectId(null);
+    setFileName("");
+    setDimensions("");
+    setImgInfo("");
+    setSourceMetadata(null);
+    setShowMetadataInspector(false);
+    showResultRef.current = false;
+    setShowResult(false);
+    beforeCanvasRef.current = null;
+    setResultCanvas(null);
+    setCompareRevision(0);
+    setCropMode(false);
+    setCropRect(null);
+    setExpandLeft(0);
+    setExpandRight(0);
+    setExpandTop(0);
+    setExpandBottom(0);
+    setOutpaintDraftBorders(null);
+    setWorkspace("restore");
+    setStatus("idle");
+    setProgress(null);
+    setMessage("Open an image or choose a recent project.");
+    if (typeof window !== "undefined") {
+      const homeUrl = buildUrlForState(window.location.pathname, { home: true, workspace: "restore" });
+      if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== homeUrl) {
+        window.history.pushState(null, "", homeUrl);
+      }
+    }
+  }, [disposeCutoutPreviewContext, disposePreviewContext, persistActiveSession, prefetchingModel, setResultCanvas]);
+
+  const applyRouteCommand = useCallback(
+    (cmd: RouteCommand) => {
+      if (cmd.home) {
+        goHome();
+        return;
+      }
+      if (cmd.workspace) {
+        setWorkspace(cmd.workspace);
+      }
+      if (cmd.tool) {
+        setTool(cmd.tool);
+      }
+      if (cmd.editSection) {
+        setActiveEditSection(cmd.editSection);
+      }
+      if (cmd.colorTab) {
+        setColorTab(cmd.colorTab);
+      }
+      if (cmd.enhanceMode) {
+        setEnhanceMode(cmd.enhanceMode);
+      }
+    },
+    [goHome]
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onRouteChange = () => {
+      const cmd = parseUrlCommand(window.location.search, window.location.hash);
+      if (cmd) {
+        applyRouteCommand(cmd);
+      }
+    };
+    window.addEventListener("popstate", onRouteChange);
+    window.addEventListener("hashchange", onRouteChange);
+    return () => {
+      window.removeEventListener("popstate", onRouteChange);
+      window.removeEventListener("hashchange", onRouteChange);
+    };
+  }, [applyRouteCommand]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const isHome = !fileName && workspace === "restore" && !urlSyncReadyRef.current && !initialRouteCmd;
+    const seo = getSeoMetaForState({
+      home: isHome || (!fileName && workspace === "restore" && tool === "brush" && !window.location.search && !window.location.hash),
+      workspace,
+      tool,
+      editSection: activeEditSection,
+      enhanceMode
+    });
+    document.title = seo.title;
+    const metaDesc = document.querySelector('meta[name="description"]');
+    if (metaDesc) {
+      metaDesc.setAttribute("content", seo.description);
+    }
+    if (!urlSyncReadyRef.current) {
+      urlSyncReadyRef.current = true;
+      if (!initialRouteCmd) return;
+    }
+    const nextUrl = buildUrlForState(window.location.pathname, {
+      home: !fileName && workspace === "restore" && tool === "brush",
+      workspace,
+      tool,
+      editSection: activeEditSection,
+      colorTab,
+      enhanceMode
+    });
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (currentUrl !== nextUrl) {
+      window.history.replaceState(null, "", nextUrl);
+    }
+  }, [workspace, tool, activeEditSection, colorTab, enhanceMode, fileName, initialRouteCmd]);
+
   const toggleEditSection = (section: EditSection) => {
     setActiveEditSection(prev => {
       const next = prev === section ? null : section;
@@ -10233,10 +10363,16 @@ export default function App() {
   return (
     <main className="app-shell">
       <header className="topbar">
-        <div className="brand">
-          <img src="./logo.svg" alt={APP_BRAND_NAME} className="brand-logo" />
-          <div><strong>{APP_BRAND_UPPERCASE}</strong><span>LOCAL EDITOR · AI RESTORATION</span></div>
-        </div>
+        <button
+          type="button"
+          className="brand brand-home-btn"
+          onClick={goHome}
+          aria-label="Go to homepage and recent projects"
+          title="Go to homepage"
+        >
+          <img src="./logo.svg" alt="" className="brand-logo" aria-hidden="true" />
+          <div><strong>{APP_BRAND_UPPERCASE}</strong><span>LOCAL IMAGE EDITOR · ON-DEVICE AI</span></div>
+        </button>
         <nav className="nav-tabs" aria-label="Workspace modes">
           {(["restore", "edit", "expand", "enhance", "cutout", "batch"] as WorkspaceTab[]).map(tab => {
             const showEditPendingDot = tab === "edit" && hasPendingEditAdjustments;

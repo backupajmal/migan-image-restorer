@@ -24,16 +24,6 @@ export const SAMPLE_IMAGES: readonly SampleImage[] = [
     workspace: "restore"
   },
   {
-    id: "repair-photo",
-    label: "Repair photo",
-    alt: "Vintage archival family portrait photograph",
-    fileName: "sample-repair-photo.webp",
-    src: "./samples/repair-photo.webp",
-    mimeType: "image/webp",
-    license: "Public Domain (CC0)",
-    workspace: "restore"
-  },
-  {
     id: "expand-scene",
     label: "Expand scene",
     alt: "Coastal mountain cliffs and ocean landscape",
