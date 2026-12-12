@@ -189,7 +189,8 @@ import {
   isSupportedImageFile,
   resolveImageFormatLabel,
   resolveImageMimeType,
-  routeDroppedFiles
+  routeDroppedFiles,
+  SUPPORTED_RASTER_IMAGE_ACCEPT
 } from "./utils/fileImport";
 import { getPrimaryModifierLabel } from "./utils/platform";
 import {
@@ -7217,6 +7218,11 @@ export default function App() {
 
   function loadMaskPng(file?: File) {
     if (!file || !maskCanvas.current) return;
+    if (!isSupportedImageFile(file)) {
+      setStatus("error");
+      setMessage("Please choose a supported mask image file (PNG or WebP).");
+      return;
+    }
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
@@ -9608,7 +9614,7 @@ export default function App() {
 
   function handleUploadCutoutBg(file?: File) {
     if (!file) return;
-    if (!file.type.startsWith("image/")) {
+    if (!isSupportedImageFile(file)) {
       setStatus("error");
       setMessage("Please choose a supported background image file.");
       return;
@@ -13726,7 +13732,7 @@ export default function App() {
                       <input
                         ref={cutoutBgFileRef}
                         type="file"
-                        accept="image/*"
+                        accept={SUPPORTED_RASTER_IMAGE_ACCEPT}
                         hidden
                         disabled={cutoutControlsDisabled}
                         onChange={e => {

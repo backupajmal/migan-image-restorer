@@ -11,6 +11,7 @@ import {
   type CutoutTrimOptions
 } from "./cutout";
 import { encodeCanvasWithTargetSize, type ExportFormat } from "./exportImage";
+import { isSupportedImageFile, normalizeImageMimeType } from "./fileImport";
 import {
   DEFAULT_METADATA_POLICY,
   extractImageMetadata,
@@ -449,6 +450,9 @@ export function resolveEffectiveBg(
 }
 
 export function decodeFileToCanvas(file: File): Promise<HTMLCanvasElement> {
+  if (!isSupportedImageFile(file)) {
+    return Promise.reject(new Error(`Unsupported image file "${file.name}".`));
+  }
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
@@ -493,6 +497,9 @@ export function inspectFileForQueue(
   file: File,
   maxDim = 96
 ): Promise<{ width: number; height: number; thumbnailUrl: string }> {
+  if (!isSupportedImageFile(file)) {
+    return Promise.reject(new Error(`Unsupported image file "${file.name}".`));
+  }
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
@@ -616,11 +623,12 @@ export function prepareWatermarkLogoDataUrl(
   file: File
 ): Promise<{ dataUrl: string; name: string; width: number; height: number }> {
   const lowerName = file.name.toLowerCase();
+  const rawType = file.type.trim();
+  const normalizedType = normalizeImageMimeType(rawType);
   const isAllowedType =
-    file.type === "image/png" ||
-    file.type === "image/webp" ||
-    lowerName.endsWith(".png") ||
-    lowerName.endsWith(".webp");
+    rawType.length > 0
+      ? normalizedType === "image/png" || normalizedType === "image/webp"
+      : lowerName.endsWith(".png") || lowerName.endsWith(".webp");
   if (!isAllowedType) {
     return Promise.reject(new Error("Please choose a PNG or WebP logo image."));
   }
