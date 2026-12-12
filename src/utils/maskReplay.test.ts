@@ -25,6 +25,20 @@ function createMockMaskCanvas(width: number, height: number): RecordedCanvas {
   const fillColor = (style: string): number => (style === "black" || style.startsWith("rgba(0,0,0") ? 0 : 255);
 
   let currentFillStyle = "white";
+  let pathPoints: Array<{ x: number; y: number }> = [];
+
+  const pointInPolygon = (px: number, py: number, pts: Array<{ x: number; y: number }>): boolean => {
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const xi = pts[i].x;
+      const yi = pts[i].y;
+      const xj = pts[j].x;
+      const yj = pts[j].y;
+      const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  };
 
   const ctx = {
     get fillStyle() {
@@ -32,6 +46,47 @@ function createMockMaskCanvas(width: number, height: number): RecordedCanvas {
     },
     set fillStyle(val: string) {
       currentFillStyle = val;
+    },
+    beginPath() {
+      pathPoints = [];
+    },
+    moveTo(x: number, y: number) {
+      pathPoints = [{ x, y }];
+    },
+    lineTo(x: number, y: number) {
+      pathPoints.push({ x, y });
+    },
+    closePath() {
+      // No-op; pointInPolygon closes implicitly from last to first vertex.
+    },
+    fill() {
+      if (pathPoints.length < 3) return;
+      const val = fillColor(currentFillStyle);
+      let minX = pathPoints[0].x;
+      let minY = pathPoints[0].y;
+      let maxX = pathPoints[0].x;
+      let maxY = pathPoints[0].y;
+      for (let i = 1; i < pathPoints.length; i++) {
+        if (pathPoints[i].x < minX) minX = pathPoints[i].x;
+        if (pathPoints[i].x > maxX) maxX = pathPoints[i].x;
+        if (pathPoints[i].y < minY) minY = pathPoints[i].y;
+        if (pathPoints[i].y > maxY) maxY = pathPoints[i].y;
+      }
+      const x0 = Math.max(0, Math.floor(minX));
+      const y0 = Math.max(0, Math.floor(minY));
+      const x1 = Math.min(width, Math.ceil(maxX));
+      const y1 = Math.min(height, Math.ceil(maxY));
+      for (let py = y0; py < y1; py++) {
+        for (let px = x0; px < x1; px++) {
+          if (pointInPolygon(px + 0.5, py + 0.5, pathPoints)) {
+            const off = (py * width + px) * 4;
+            data[off] = val;
+            data[off + 1] = val;
+            data[off + 2] = val;
+            data[off + 3] = 255;
+          }
+        }
+      }
     },
     fillRect(x: number, y: number, w: number, h: number) {
       const val = fillColor(currentFillStyle);
@@ -213,5 +268,121 @@ describe("replayMaskCommands and drawCommand bounds tracking", () => {
     const bounded = scanMaskBoundsFromCanvas(canvas.ctx, width, height, { x: 30, y: 40, w: 50, h: 40 });
     expect(bounded).toEqual({ x: 40, y: 50, w: 20, h: 10 });
     expect(canvas.getImageDataCalls).toEqual([{ x: 30, y: 40, w: 50, h: 40 }]);
+  });
+
+  it("replays box subtract commands and tightens bounds via bounded rescan without full-canvas readback", () => {
+    const width = 1000;
+    const height = 800;
+    const canvas = createMockMaskCanvas(width, height);
+    const addBox: Rect = { x: 200, y: 150, w: 80, h: 60 };
+    const subBox: Rect = { x: 200, y: 150, w: 30, h: 60 };
+
+    const commands: MaskCommand[] = [
+      { kind: "box", rect: addBox, mode: "add" },
+      { kind: "box", rect: subBox, mode: "subtract" }
+    ];
+
+    const replayedBounds = replayMaskCommands(canvas.ctx, width, height, commands);
+    const fullScanBounds = computeMaskBoundsFromRgba(canvas.data, width, height);
+
+    expect(replayedBounds).toEqual(fullScanBounds);
+    expect(replayedBounds).toEqual({ x: 230, y: 150, w: 50, h: 60 });
+    expect(canvas.getImageDataCalls).toEqual([addBox]);
+  });
+
+  it("replays lasso add and lasso subtract commands with bounded rescan tightening", () => {
+    const width = 800;
+    const height = 600;
+    const canvas = createMockMaskCanvas(width, height);
+    const addPoly = [
+      { x: 100, y: 100 },
+      { x: 180, y: 100 },
+      { x: 180, y: 160 },
+      { x: 100, y: 160 }
+    ];
+    const subPoly = [
+      { x: 100, y: 100 },
+      { x: 130, y: 100 },
+      { x: 130, y: 160 },
+      { x: 100, y: 160 }
+    ];
+
+    const commands: MaskCommand[] = [
+      { kind: "lasso", points: addPoly, mode: "add" },
+      { kind: "lasso", points: subPoly, mode: "subtract" }
+    ];
+
+    const replayedBounds = replayMaskCommands(canvas.ctx, width, height, commands);
+    const fullScanBounds = computeMaskBoundsFromRgba(canvas.data, width, height);
+
+    expect(replayedBounds).toEqual(fullScanBounds);
+    expect(replayedBounds).toEqual({ x: 130, y: 100, w: 50, h: 60 });
+    expect(canvas.getImageDataCalls).toHaveLength(1);
+    expect(canvas.getImageDataCalls[0].w).toBeLessThan(width);
+    expect(canvas.getImageDataCalls[0].h).toBeLessThan(height);
+  });
+
+  it("treats box and lasso subtract on an empty mask as a no-op with zero pixel readbacks", () => {
+    const width = 640;
+    const height = 480;
+    const canvas = createMockMaskCanvas(width, height);
+
+    const commands: MaskCommand[] = [
+      { kind: "box", rect: { x: 20, y: 20, w: 60, h: 40 }, mode: "subtract" },
+      {
+        kind: "lasso",
+        points: [
+          { x: 100, y: 100 },
+          { x: 150, y: 100 },
+          { x: 125, y: 150 }
+        ],
+        mode: "subtract"
+      }
+    ];
+
+    const replayedBounds = replayMaskCommands(canvas.ctx, width, height, commands);
+    expect(replayedBounds).toBeNull();
+    expect(canvas.getImageDataCalls).toHaveLength(0);
+    expect(computeMaskBoundsFromRgba(canvas.data, width, height)).toBeNull();
+  });
+
+  it("returns null when box subtract completely clears an existing mask", () => {
+    const width = 500;
+    const height = 400;
+    const canvas = createMockMaskCanvas(width, height);
+    const addBox: Rect = { x: 50, y: 60, w: 40, h: 30 };
+
+    const replayedBounds = replayMaskCommands(canvas.ctx, width, height, [
+      { kind: "box", rect: addBox },
+      { kind: "box", rect: { x: 40, y: 50, w: 60, h: 50 }, mode: "subtract" }
+    ]);
+
+    expect(replayedBounds).toBeNull();
+    expect(computeMaskBoundsFromRgba(canvas.data, width, height)).toBeNull();
+    expect(canvas.getImageDataCalls).toEqual([addBox]);
+  });
+
+  it("replays legacy box and lasso commands without mode as additive", () => {
+    const width = 400;
+    const height = 300;
+    const canvas = createMockMaskCanvas(width, height);
+    const legacyCommands: MaskCommand[] = [
+      { kind: "box", rect: { x: 20, y: 30, w: 40, h: 20 } },
+      {
+        kind: "lasso",
+        points: [
+          { x: 100, y: 100 },
+          { x: 140, y: 100 },
+          { x: 140, y: 130 },
+          { x: 100, y: 130 }
+        ]
+      }
+    ];
+
+    const replayedBounds = replayMaskCommands(canvas.ctx, width, height, legacyCommands);
+    const fullScanBounds = computeMaskBoundsFromRgba(canvas.data, width, height);
+
+    expect(replayedBounds).toEqual(fullScanBounds);
+    expect(replayedBounds).toEqual({ x: 20, y: 30, w: 120, h: 100 });
   });
 });

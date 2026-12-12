@@ -10,8 +10,8 @@ export type MorphOp = "grow" | "shrink" | "smooth" | "fillHoles";
 
 export type MaskCommand =
   | { kind: "stroke"; eraser: boolean; brush: number; hardness: number; opacity: number; points: Point[] }
-  | { kind: "box"; rect: Rect }
-  | { kind: "lasso"; points: Point[] }
+  | { kind: "box"; rect: Rect; mode?: SelectionMode }
+  | { kind: "lasso"; points: Point[]; mode?: SelectionMode }
   | { kind: "patch"; rect: Rect; data: Uint8Array; mode: SelectionMode }
   | { kind: "morph"; op: MorphOp; radius: number }
   | { kind: "invert" }

@@ -119,11 +119,11 @@ export function drawCommand(
     ctx.putImageData(img, 0, 0);
     return { dirtyRect: w > 0 && h > 0 ? { x: 0, y: 0, w, h } : null };
   } else if (cmd.kind === "box") {
-    ctx.fillStyle = "black";
+    ctx.fillStyle = cmd.mode === "subtract" ? "white" : "black";
     ctx.fillRect(cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h);
     return { dirtyRect: clampRect(cmd.rect, w, h) };
   } else if (cmd.kind === "lasso" && cmd.points.length >= 3) {
-    ctx.fillStyle = "black";
+    ctx.fillStyle = cmd.mode === "subtract" ? "white" : "black";
     ctx.beginPath();
     ctx.moveTo(cmd.points[0].x, cmd.points[0].y);
     let minX = cmd.points[0].x;
@@ -256,6 +256,13 @@ export function stepMaskCommand(
 
   if (cmd.kind === "box") {
     if (!state.known) return state;
+    if (cmd.mode === "subtract") {
+      return {
+        bounds: state.bounds,
+        known: true,
+        needsRescan: state.needsRescan || state.bounds !== null
+      };
+    }
     return {
       bounds: dirty ? mergeBounds(state.bounds, dirty) : state.bounds,
       known: true,
@@ -265,6 +272,13 @@ export function stepMaskCommand(
 
   if (cmd.kind === "lasso") {
     if (!state.known) return state;
+    if (cmd.mode === "subtract") {
+      return {
+        bounds: state.bounds,
+        known: true,
+        needsRescan: state.needsRescan || state.bounds !== null
+      };
+    }
     return {
       bounds: dirty ? mergeBounds(state.bounds, dirty) : state.bounds,
       known: true,

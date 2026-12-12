@@ -368,4 +368,44 @@ describe("projectArchive", () => {
 
     expect(maxGapMs).toBeLessThan(50);
   });
+
+  it("round-trips box and lasso commands with add, subtract, and legacy omitted mode in .kroma archives", async () => {
+    const session = makeFullSession();
+    session.document.mask.commands = [
+      { kind: "box", rect: { x: 10, y: 20, w: 100, h: 80 } },
+      { kind: "box", rect: { x: 30, y: 40, w: 20, h: 20 }, mode: "subtract" },
+      {
+        kind: "lasso",
+        points: [
+          { x: 200, y: 200 },
+          { x: 260, y: 200 },
+          { x: 230, y: 260 }
+        ],
+        mode: "add"
+      },
+      {
+        kind: "lasso",
+        points: [
+          { x: 210, y: 210 },
+          { x: 240, y: 210 },
+          { x: 225, y: 240 }
+        ],
+        mode: "subtract"
+      },
+      {
+        kind: "lasso",
+        points: [
+          { x: 300, y: 300 },
+          { x: 340, y: 300 },
+          { x: 320, y: 340 }
+        ]
+      }
+    ];
+    session.document.mask.commandIdx = session.document.mask.commands.length;
+
+    const archiveBlob = await serializeProjectArchive(session);
+    const restored = await deserializeProjectArchive(archiveBlob);
+
+    expect(restored.document.mask.commands).toEqual(session.document.mask.commands);
+  });
 });

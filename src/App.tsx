@@ -802,6 +802,7 @@ export default function App() {
   const lastPtRef = useRef<Point | null>(null);
   const shapeStartRef = useRef<Point | null>(null);
   const lassoPtsRef = useRef<Point[]>([]);
+  const shapeModeRef = useRef<SelectionMode>("add");
   const slidingRef = useRef(false);
   const activeTouchPointersRef = useRef<Map<number, Point>>(new Map());
   const pinchStartRef = useRef<PinchStartState | null>(null);
@@ -3304,6 +3305,7 @@ export default function App() {
     lastPtRef.current = null;
     shapeStartRef.current = null;
     lassoPtsRef.current = [];
+    shapeModeRef.current = "add";
     cutoutLastPtRef.current = null;
     cutoutActiveStrokeRef.current = [];
 
@@ -4185,8 +4187,10 @@ export default function App() {
       paintOverlay(dirty);
     } else if (tool === "box") {
       shapeStartRef.current = p;
+      shapeModeRef.current = e.altKey ? "subtract" : selectionMode;
     } else if (tool === "lasso") {
       lassoPtsRef.current = [p];
+      shapeModeRef.current = e.altKey ? "subtract" : selectionMode;
     }
   }
 
@@ -4313,11 +4317,13 @@ export default function App() {
       paintOverlay(dirty);
     } else if (tool === "box" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
+      const isSubtract = shapeModeRef.current === "subtract";
       paintOverlay(null, (ctx, cw) => {
         ctx.save();
-        ctx.fillStyle = "rgba(255, 65, 75, 0.42)";
-        ctx.strokeStyle = "#ff5965";
+        ctx.fillStyle = isSubtract ? "rgba(56, 189, 248, 0.32)" : "rgba(255, 65, 75, 0.42)";
+        ctx.strokeStyle = isSubtract ? "#38bdf8" : "#ff5965";
         ctx.lineWidth = Math.max(2, cw / 500);
+        if (isSubtract) ctx.setLineDash([Math.max(6, cw / 140), Math.max(4, cw / 210)]);
         ctx.fillRect(r.x, r.y, r.w, r.h);
         ctx.strokeRect(r.x, r.y, r.w, r.h);
         ctx.restore();
@@ -4326,12 +4332,14 @@ export default function App() {
       const pts = lassoPtsRef.current;
       const last = pts[pts.length - 1];
       if (!last || (p.x - last.x) ** 2 + (p.y - last.y) ** 2 >= 4) pts.push(p);
+      const isSubtract = shapeModeRef.current === "subtract";
       paintOverlay(null, (ctx, cw) => {
         if (pts.length < 2) return;
         ctx.save();
-        ctx.strokeStyle = "#ff5965";
-        ctx.fillStyle = "rgba(255, 65, 75, 0.28)";
+        ctx.strokeStyle = isSubtract ? "#38bdf8" : "#ff5965";
+        ctx.fillStyle = isSubtract ? "rgba(56, 189, 248, 0.22)" : "rgba(255, 65, 75, 0.28)";
         ctx.lineWidth = Math.max(2, cw / 500);
+        if (isSubtract) ctx.setLineDash([Math.max(6, cw / 140), Math.max(4, cw / 210)]);
         ctx.beginPath();
         ctx.moveTo(pts[0].x, pts[0].y);
         for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
@@ -4530,21 +4538,29 @@ export default function App() {
       }
     } else if (tool === "box" && shapeStartRef.current) {
       const r = normalizeRect(shapeStartRef.current, p);
+      const mode = shapeModeRef.current;
       shapeStartRef.current = null;
+      shapeModeRef.current = "add";
       if (r.w > 1 && r.h > 1) {
-        mctx.fillStyle = "black";
+        mctx.fillStyle = mode === "subtract" ? "white" : "black";
         mctx.fillRect(r.x, r.y, r.w, r.h);
-        setMaskBounds(mergeBounds(maskBoundsRef.current, r));
-        pushCommand({ kind: "box", rect: r });
-        paintOverlay(r);
+        if (mode === "subtract") {
+          recomputeBoundsFromMask(maskBoundsRef.current);
+        } else {
+          setMaskBounds(mergeBounds(maskBoundsRef.current, r));
+        }
+        pushCommand({ kind: "box", rect: r, mode });
+        paintOverlay(null);
       } else {
         paintOverlay(null);
       }
     } else if (tool === "lasso") {
       const pts = lassoPtsRef.current;
+      const mode = shapeModeRef.current;
       lassoPtsRef.current = [];
+      shapeModeRef.current = "add";
       if (pts.length >= 3) {
-        mctx.fillStyle = "black";
+        mctx.fillStyle = mode === "subtract" ? "white" : "black";
         mctx.beginPath();
         mctx.moveTo(pts[0].x, pts[0].y);
         let minX = pts[0].x, minY = pts[0].y, maxX = pts[0].x, maxY = pts[0].y;
@@ -4558,9 +4574,13 @@ export default function App() {
         mctx.closePath();
         mctx.fill();
         const bounds = { x: Math.floor(minX), y: Math.floor(minY), w: Math.ceil(maxX - minX) + 1, h: Math.ceil(maxY - minY) + 1 };
-        setMaskBounds(mergeBounds(maskBoundsRef.current, bounds));
-        pushCommand({ kind: "lasso", points: pts });
-        paintOverlay(bounds);
+        if (mode === "subtract") {
+          recomputeBoundsFromMask(maskBoundsRef.current);
+        } else {
+          setMaskBounds(mergeBounds(maskBoundsRef.current, bounds));
+        }
+        pushCommand({ kind: "lasso", points: pts, mode });
+        paintOverlay(null);
       } else {
         paintOverlay(null);
       }
@@ -8079,10 +8099,28 @@ export default function App() {
                 ) : (
                   <div className="insp-section">
                     <div className="insp-title">{tool === "box" ? "Box Selection" : "Lasso Selection"}</div>
+                    <div className="seg-toggle" role="group" aria-label="Selection mode">
+                      <button
+                        type="button"
+                        className={selectionMode === "add" ? "active" : ""}
+                        onClick={() => setSelectionMode("add")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Add
+                      </button>
+                      <button
+                        type="button"
+                        className={selectionMode === "subtract" ? "active" : ""}
+                        onClick={() => setSelectionMode("subtract")}
+                        disabled={!fileName || busy || showResult}
+                      >
+                        Subtract
+                      </button>
+                    </div>
                     <p className="hint-text" style={{ margin: 0 }}>
                       {tool === "box"
-                        ? "Click and drag on the canvas to mask a rectangular region."
-                        : "Click and drag on the canvas to trace a freehand mask loop."}
+                        ? "Click and drag on the canvas to mask a rectangular region. Hold Alt while dragging to subtract."
+                        : "Click and drag on the canvas to trace a freehand mask loop. Hold Alt while dragging to subtract."}
                     </p>
                   </div>
                 )}
