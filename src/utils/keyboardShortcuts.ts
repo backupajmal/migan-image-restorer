@@ -81,6 +81,7 @@ export type UndoRedoAction =
 
 export interface UndoRedoRoutingContext {
   workspace: WorkspaceTab;
+  tool?: EditorTool;
   busy: boolean;
   showExport: boolean;
   showResult: boolean;
@@ -92,6 +93,10 @@ export interface UndoRedoRoutingContext {
   docStateIdx: number;
   docStateCount: number;
   altKey?: boolean;
+}
+
+export function isRetouchTool(tool?: EditorTool): boolean {
+  return tool === "clone" || tool === "heal";
 }
 
 export function isEditableTarget(el: Element | null | undefined): boolean {
@@ -157,7 +162,7 @@ export function resolveUndoRedoAction(
     return cutoutIdx < cutoutCount ? "redo-cutout" : "none";
   }
   if (ctx.workspace === "restore") {
-    if (ctx.altKey) {
+    if (ctx.altKey || isRetouchTool(ctx.tool)) {
       if (direction === "undo") {
         return ctx.docStateIdx > 0 ? "undo-edit" : "none";
       }
@@ -180,11 +185,12 @@ export function resolveUndoRedoAction(
 export function formatEditHistoryTooltip(
   direction: UndoRedoDirection,
   targetLabel?: string | null,
-  workspace?: WorkspaceTab
+  workspace?: WorkspaceTab,
+  tool?: EditorTool
 ): string {
   const action = direction === "undo" ? "Undo edit" : "Redo edit";
   const shortcut =
-    workspace === "restore"
+    workspace === "restore" && !isRetouchTool(tool)
       ? direction === "undo"
         ? "Ctrl+Alt+Z"
         : "Ctrl+Alt+Y"
