@@ -247,13 +247,26 @@ describe("resolveZoomShortcut", () => {
     expect(resolveZoomShortcut({ key: "1" })).toBe("actual");
   });
 
-  it("ignores modified zoom keys and unmapped keys", () => {
-    expect(resolveZoomShortcut({ key: "+", ctrlKey: true })).toBeNull();
-    expect(resolveZoomShortcut({ key: "=", metaKey: true })).toBeNull();
+  it("maps Ctrl and Meta (Cmd) +, =, -, 0, and 1 to zoom actions", () => {
+    expect(resolveZoomShortcut({ key: "+", ctrlKey: true })).toBe("in");
+    expect(resolveZoomShortcut({ key: "=", ctrlKey: true })).toBe("in");
+    expect(resolveZoomShortcut({ key: "+", metaKey: true })).toBe("in");
+    expect(resolveZoomShortcut({ key: "=", metaKey: true })).toBe("in");
+    expect(resolveZoomShortcut({ key: "-", ctrlKey: true })).toBe("out");
+    expect(resolveZoomShortcut({ key: "-", metaKey: true })).toBe("out");
+    expect(resolveZoomShortcut({ key: "0", ctrlKey: true })).toBe("fit");
+    expect(resolveZoomShortcut({ key: "0", metaKey: true })).toBe("fit");
+    expect(resolveZoomShortcut({ key: "1", ctrlKey: true })).toBe("actual");
+    expect(resolveZoomShortcut({ key: "1", metaKey: true })).toBe("actual");
+  });
+
+  it("ignores Alt combinations and unmapped keys", () => {
     expect(resolveZoomShortcut({ key: "-", altKey: true })).toBeNull();
-    expect(resolveZoomShortcut({ key: "0", ctrlKey: true })).toBeNull();
-    expect(resolveZoomShortcut({ key: "1", metaKey: true })).toBeNull();
+    expect(resolveZoomShortcut({ key: "+", altKey: true })).toBeNull();
+    expect(resolveZoomShortcut({ key: "0", ctrlKey: true, altKey: true })).toBeNull();
+    expect(resolveZoomShortcut({ key: "1", metaKey: true, altKey: true })).toBeNull();
     expect(resolveZoomShortcut({ key: "2" })).toBeNull();
+    expect(resolveZoomShortcut({ key: "2", ctrlKey: true })).toBeNull();
   });
 });
 

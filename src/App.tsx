@@ -6847,8 +6847,8 @@ export default function App() {
           <div className="shortcuts-row">
             <span><b>O / W / B / E / M / L / C / H / S / J</b> Switch tools</span>
             <span><b>[ / ]</b> Brush size (Restore / Cutout)</span>
-            <span><b>+ / -</b> Zoom</span>
-            <span><b>1 / 0</b> Actual / Fit</span>
+            <span><b>+ / -</b> or <b>{primaryMod}++ / {primaryMod}+-</b> Zoom</span>
+            <span><b>1 / 0</b> or <b>{primaryMod}+1 / {primaryMod}+0</b> Actual / Fit</span>
             <span><b>Space + Drag</b> Pan canvas</span>
             <span><b>Scroll</b> Zoom toward cursor</span>
           </div>
@@ -7414,13 +7414,13 @@ export default function App() {
                   )}
                   {fileName && (
                     <div className="zoom-pill">
-                      <button onMouseDown={e => e.preventDefault()} onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} title="Zoom out (-)" aria-label="Zoom out">−</button>
+                      <button onMouseDown={e => e.preventDefault()} onClick={() => setZoom(z => Math.max(0.25, Number((z / 1.2).toFixed(2))))} title={`Zoom out (- or ${primaryMod}+-)`} aria-label="Zoom out">−</button>
                       <span>{Math.round(zoom * 100)}%</span>
-                      <button onMouseDown={e => e.preventDefault()} onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} title="Zoom in (+)" aria-label="Zoom in">+</button>
-                      <button onMouseDown={e => e.preventDefault()} onClick={zoomToActualPixels} title="Actual size (1)">
+                      <button onMouseDown={e => e.preventDefault()} onClick={() => setZoom(z => Math.min(6, Number((z * 1.2).toFixed(2))))} title={`Zoom in (+ or ${primaryMod}++)`} aria-label="Zoom in">+</button>
+                      <button onMouseDown={e => e.preventDefault()} onClick={zoomToActualPixels} title={`Actual size (1 or ${primaryMod}+1)`}>
                         1:1<kbd className="zoom-key-hint" aria-hidden="true">1</kbd>
                       </button>
-                      <button onMouseDown={e => e.preventDefault()} onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} title="Fit to screen (0)">
+                      <button onMouseDown={e => e.preventDefault()} onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} title={`Fit to screen (0 or ${primaryMod}+0)`}>
                         Fit<kbd className="zoom-key-hint" aria-hidden="true">0</kbd>
                       </button>
                     </div>

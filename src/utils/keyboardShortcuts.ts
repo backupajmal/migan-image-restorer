@@ -120,7 +120,7 @@ export function adjustBrushSize(
 }
 
 export function resolveZoomShortcut(e: KeyEventLike): ZoomShortcutAction | null {
-  if (hasShortcutModifier(e)) return null;
+  if (e.altKey) return null;
   if (e.key === "+" || e.key === "=") return "in";
   if (e.key === "-") return "out";
   if (e.key === "0") return "fit";
