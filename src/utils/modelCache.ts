@@ -18,6 +18,9 @@ export interface ModelCatalogEntry {
   key: ModelKey;
   name: string;
   description: string;
+  displayName: string;
+  taskSummary: string;
+  technicalName: string;
   approxSize: string;
   label: string;
   localFile: string;
@@ -29,8 +32,11 @@ export interface ModelCatalogEntry {
 export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   migan: {
     key: "migan",
-    name: "Object Removal (MI-GAN)",
     description: "Removes brushed objects and fills outpaint borders",
+    name: "MI-GAN",
+    displayName: "Object Removal & Fill",
+    taskSummary: "Removes objects and fills expanded edges",
+    technicalName: "MI-GAN",
     approxSize: "~28 MB",
     label: "Object Removal (MI-GAN) (~28 MB)",
     ...modelManifest.migan,
@@ -38,8 +44,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   },
   span2x: {
     key: "span2x",
-    name: "2x Upscale",
     description: "Doubles image resolution with AI detail",
+    name: "2x Upscale SPAN",
+    displayName: "2× AI Upscaler",
+    taskSummary: "Doubles image resolution with sharp detail",
+    technicalName: "2x Upscale SPAN",
     approxSize: "~1.6 MB",
     label: "2x Upscale (~1.6 MB)",
     ...modelManifest.span2x,
@@ -47,8 +56,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   },
   span4x: {
     key: "span4x",
-    name: "4x Upscale",
     description: "Quadruples image resolution with AI detail",
+    name: "4x ClearReality SPAN",
+    displayName: "4× AI Upscaler",
+    taskSummary: "Quadruples resolution for clean enlargements",
+    technicalName: "4x ClearReality SPAN",
     approxSize: "~1.6 MB",
     label: "4x Upscale (~1.6 MB)",
     ...modelManifest.span4x,
@@ -56,8 +68,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   },
   cutout: {
     key: "cutout",
-    name: "Background Cutout",
     description: "Separates subjects from backgrounds",
+    name: "ORMBG Cutout",
+    displayName: "Background Cutout",
+    taskSummary: "Separates subjects from backgrounds locally",
+    technicalName: "ORMBG Cutout",
     approxSize: "~42 MB",
     label: "Background Cutout (~42 MB)",
     ...modelManifest.cutout,
@@ -65,8 +80,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   },
   denoise: {
     key: "denoise",
-    name: "AI Denoise",
     description: "Reduces image noise while preserving detail",
+    name: "1× AI Denoise RealPLKSR",
+    displayName: "AI Denoise",
+    taskSummary: "Reduces sensor noise and compression artifacts",
+    technicalName: "1× AI Denoise RealPLKSR",
     approxSize: "~28.5 MB",
     label: "AI Denoise (~28.5 MB)",
     ...modelManifest.denoise,
@@ -74,8 +92,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   },
   faceDetect: {
     key: "faceDetect",
-    name: "Face Detection",
     description: "Locates faces before restoration",
+    name: "YuNet Face Detector",
+    displayName: "Face Detection",
+    taskSummary: "Locates faces automatically for portrait restoration",
+    technicalName: "YuNet Face Detector",
     approxSize: "~0.2 MB",
     label: "Face Detection (~0.2 MB)",
     ...modelManifest.faceDetect,
@@ -83,8 +104,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   },
   faceRestore: {
     key: "faceRestore",
-    name: "Face Restoration",
     description: "Restores blurry or degraded facial details",
+    name: "CodeFormer Face Restorer",
+    displayName: "Face Restoration",
+    taskSummary: "Sharpens and restores blurry portrait faces",
+    technicalName: "CodeFormer Face Restorer",
     approxSize: "~180 MB",
     label: "Face Restoration (~180 MB)",
     ...modelManifest.faceRestore,
@@ -92,8 +116,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   },
   samEncoder: {
     key: "samEncoder",
-    name: "Smart Selection (Image Encoder)",
     description: "Analyzes image regions for click-to-select",
+    name: "SlimSAM Encoder",
+    displayName: "Smart Selection Encoder",
+    taskSummary: "Analyzes image regions for click-to-select masks",
+    technicalName: "SlimSAM Encoder",
     approxSize: "~8.5 MB",
     label: "Smart Selection (Image Encoder) (~8.5 MB)",
     ...modelManifest.samEncoder,
@@ -101,8 +128,11 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   },
   samDecoder: {
     key: "samDecoder",
-    name: "Smart Selection (Mask Decoder)",
     description: "Generates selection masks from your clicks",
+    name: "SlimSAM Decoder",
+    displayName: "Smart Selection Decoder",
+    taskSummary: "Refines object masks from include/exclude clicks",
+    technicalName: "SlimSAM Decoder",
     approxSize: "~4.7 MB",
     label: "Smart Selection (Mask Decoder) (~4.7 MB)",
     ...modelManifest.samDecoder,
@@ -110,7 +140,10 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   },
   colorize: {
     key: "colorize",
-    name: "DDColor Tiny Colorizer",
+    name: "DDColor Tiny",
+    displayName: "AI Photo Colorizer",
+    taskSummary: "Adds natural color to monochrome or faded photos",
+    technicalName: "DDColor Tiny",
     description: "Adds natural color to monochrome or faded photos",
     approxSize: "~129 MB",
     label: "DDColor Tiny Colorizer (~129 MB)",
@@ -136,6 +169,9 @@ export interface ModelCacheEntryStatus {
   key: ModelKey;
   name: string;
   description: string;
+  displayName: string;
+  taskSummary: string;
+  technicalName: string;
   approxSize: string;
   label: string;
   url: string;
@@ -206,6 +242,9 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
         key: entry.key,
         name: entry.name,
         description: entry.description,
+        displayName: entry.displayName,
+        taskSummary: entry.taskSummary,
+        technicalName: entry.technicalName,
         approxSize: entry.approxSize,
         label: entry.label,
         url: entry.url,
@@ -233,6 +272,9 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
           key: model.key,
           name: model.name,
           description: model.description,
+          displayName: model.displayName,
+          taskSummary: model.taskSummary,
+          technicalName: model.technicalName,
           approxSize: model.approxSize,
           label: model.label,
           url: model.url,
@@ -245,6 +287,9 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
           key: model.key,
           name: model.name,
           description: model.description,
+          displayName: model.displayName,
+          taskSummary: model.taskSummary,
+          technicalName: model.technicalName,
           approxSize: model.approxSize,
           label: model.label,
           url: model.url,
@@ -263,6 +308,9 @@ export async function inspectModelCache(): Promise<ModelCacheInspection> {
         key: entry.key,
         name: entry.name,
         description: entry.description,
+        displayName: entry.displayName,
+        taskSummary: entry.taskSummary,
+        technicalName: entry.technicalName,
         approxSize: entry.approxSize,
         label: entry.label,
         url: entry.url,

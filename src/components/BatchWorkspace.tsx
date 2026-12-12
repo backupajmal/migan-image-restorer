@@ -44,6 +44,11 @@ import {
 import { findMatchingPresetId, sanitizeAdjustments, type ColorPreset } from "../utils/colorPresets";
 import { isSupportedImageFile } from "../utils/fileImport";
 import {
+  BATCH_CUTOUT_SUMMARY,
+  ENHANCE_MODE_ORDER,
+  getEnhanceModeLabel
+} from "../utils/uiCopy";
+import {
   DEFAULT_ADJUSTMENTS,
   isDefaultCurves,
   isDefaultHsl,
@@ -126,15 +131,6 @@ function bgModeLabel(bgMode: BatchBgMode): string {
   return "Transparent";
 }
 
-const ENHANCE_MODE_LABELS: Record<BatchEnhanceMode, string> = {
-  colorize: "AI Colorize (1x)",
-  denoise: "AI Denoise (1x)",
-  face_restore: "AI Face Restore (1x)",
-  span2x: "2× AI Upscale (SPAN)",
-  span4x: "4× AI Upscale (ClearReality)",
-  sharpen: "Sharpen (CPU, No Grain)",
-  sharpen_grain: "Sharpen + Grain (CPU)"
-};
 
 const ENHANCE_ADD_ORDER: BatchEnhanceMode[] = [
   "colorize",
@@ -908,7 +904,7 @@ export function BatchWorkspace({
         <div className="batch-stage-foot">
           <span className="batch-stage-engine">
             <span className={`batch-dot ${running ? "done" : ""}`} aria-hidden="true" />
-            Processing locally · {engine === "webgpu" ? "WebGPU" : "WebAssembly"}
+            Processing locally · {engine === "webgpu" ? "GPU" : "CPU"}
           </span>
           {running && progressPct !== null && (
             <div
@@ -1316,7 +1312,7 @@ export function BatchWorkspace({
                 })()}
               </div>
             ) : (
-              <p className="batch-card-summary">Local ORMBG subject extraction</p>
+              <p className="batch-card-summary">{BATCH_CUTOUT_SUMMARY}</p>
             )}
           </div>
 
@@ -1373,7 +1369,7 @@ export function BatchWorkspace({
                           onClick={() => setExpandedStepId(isExpanded ? null : step.id)}
                         >
                           <span className="batch-step-label">
-                            {index + 1}. {ENHANCE_MODE_LABELS[step.mode]}
+                            {index + 1}. {getEnhanceModeLabel(step.mode)}
                           </span>
                         </button>
                         <div className="batch-step-actions">
@@ -1426,13 +1422,11 @@ export function BatchWorkspace({
                               updateEnhancementStep(step.id, { mode: e.target.value as BatchEnhanceMode })
                             }
                           >
-                            <option value="colorize">AI Colorize (1x)</option>
-                            <option value="denoise">AI Denoise (1x)</option>
-                            <option value="face_restore">AI Face Restore (1x)</option>
-                            <option value="span2x">2× AI Upscale (SPAN)</option>
-                            <option value="span4x">4× AI Upscale (ClearReality)</option>
-                            <option value="sharpen">Sharpen (CPU, No Grain)</option>
-                            <option value="sharpen_grain">Sharpen + Grain (CPU)</option>
+                            {ENHANCE_MODE_ORDER.map(mode => (
+                              <option key={mode} value={mode}>
+                                {getEnhanceModeLabel(mode)}
+                              </option>
+                            ))}
                           </select>
                           {(step.mode === "colorize" || step.mode === "denoise" || step.mode === "face_restore") && (
                             <div className="insp-sub">
