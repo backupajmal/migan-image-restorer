@@ -368,8 +368,9 @@ footer { margin-top: 20px; border-top: 1px solid var(--border-decorative); paddi
 .confirm-modal-body { padding: 14px 18px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
 .confirm-modal-body p { margin: 0; }
 .confirm-modal-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
-.modal-head { flex-shrink: 0; display: flex; justify-content: space-between; align-items: center; padding: 16px 18px 12px; margin-bottom: 0; border-bottom: 1px solid var(--border-decorative); }
+.modal-head { flex-shrink: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 16px 18px 12px; margin-bottom: 0; border-bottom: 1px solid var(--border-decorative); }
 .modal-head strong { font: 700 15px Manrope; }
+.modal-head-actions { display: flex; align-items: center; gap: 8px; }
 .modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 18px; display: grid; grid-template-columns: minmax(260px, 5fr) minmax(0, 7fr); gap: 20px; align-items: start; align-content: start; scrollbar-width: thin; scrollbar-color: var(--surface-subtle-hover) transparent; }
 .modal-body::-webkit-scrollbar { width: 5px; }
 .modal-body::-webkit-scrollbar-track { background: transparent; }
