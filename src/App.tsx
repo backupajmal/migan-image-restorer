@@ -144,6 +144,13 @@ import {
   type CropHandle
 } from "./utils/cropGeometry";
 import {
+  computeUpscalePlan,
+  formatUpscaleLimitError,
+  getUpscaleScale,
+  MAX_OUTPUT_PIXELS,
+  parseCustomUpscaleWidth
+} from "./utils/upscaleSizing";
+import {
   blurRgba,
   compositeCutoutResult,
   computeCenterTransform,
@@ -951,6 +958,8 @@ export default function App() {
   const [procRes, setProcRes] = useState<ProcRes>("2048");
   const [enhanceMode, setEnhanceMode] = useState<EnhanceMode>("sharpen");
   const [enhanceMaskOnly, setEnhanceMaskOnly] = useState(false);
+  const [upscaleCustomEnabled, setUpscaleCustomEnabled] = useState(false);
+  const [upscaleCustomWidthDraft, setUpscaleCustomWidthDraft] = useState("");
   const [detailAmount, setDetailAmount] = useState(45);
   const [grainAmount, setGrainAmount] = useState(14);
   const [denoiseBlend, setDenoiseBlend] = useState(85);
@@ -1200,6 +1209,37 @@ export default function App() {
     },
     []
   );
+
+  const committedDims = useMemo(() => {
+    if (!fileName) return null;
+    void docVersion;
+    const canvas = getCommittedCanvas();
+    if (!canvas || canvas.width <= 0 || canvas.height <= 0) return null;
+    return { width: canvas.width, height: canvas.height };
+  }, [fileName, docVersion, getCommittedCanvas]);
+
+  const upscaleScale = getUpscaleScale(enhanceMode);
+  const upscalePlan = useMemo(() => {
+    if (!committedDims || !upscaleScale) return null;
+    const customWidth = upscaleCustomEnabled ? parseCustomUpscaleWidth(upscaleCustomWidthDraft) : null;
+    return computeUpscalePlan({
+      sourceWidth: committedDims.width,
+      sourceHeight: committedDims.height,
+      scale: upscaleScale,
+      customWidth
+    });
+  }, [committedDims, upscaleScale, upscaleCustomEnabled, upscaleCustomWidthDraft]);
+
+  useEffect(() => {
+    if (!committedDims || !upscaleScale) return;
+    const maxW = committedDims.width * upscaleScale;
+    setUpscaleCustomWidthDraft(prev => {
+      const parsed = parseCustomUpscaleWidth(prev);
+      if (parsed === null) return prev;
+      const clamped = Math.min(maxW, Math.max(1, Math.round(parsed)));
+      return clamped === parsed ? prev : String(clamped);
+    });
+  }, [committedDims, upscaleScale]);
 
   const clearEditPreviewCanvas = useCallback(() => {
     const preview = previewCanvas.current;
@@ -3162,6 +3202,8 @@ export default function App() {
       setExpandTop(0);
       setExpandBottom(0);
       setTextActive(false);
+      setUpscaleCustomEnabled(false);
+      setUpscaleCustomWidthDraft("");
       setAdj(DEFAULT_ADJUSTMENTS);
       setStraightenDeg(0);
       showResultRef.current = false;
@@ -3349,6 +3391,8 @@ export default function App() {
     setExpandTop(0);
     setExpandBottom(0);
     setTextActive(false);
+    setUpscaleCustomEnabled(false);
+    setUpscaleCustomWidthDraft("");
 
     if (decoded.result && session.result) {
       setResultCanvas(decoded.result, session.result.blob);
@@ -9544,6 +9588,22 @@ export default function App() {
       return;
     }
 
+    const upscaleScaleForRun = getUpscaleScale(enhanceMode);
+    if (!upscaleScaleForRun) return;
+    const w = source.width;
+    const h = source.height;
+    const plan = computeUpscalePlan({
+      sourceWidth: w,
+      sourceHeight: h,
+      scale: upscaleScaleForRun,
+      customWidth: upscaleCustomEnabled ? parseCustomUpscaleWidth(upscaleCustomWidthDraft) : null
+    });
+    if (plan.exceedsLimit) {
+      setStatus("error");
+      setMessage(formatUpscaleLimitError(plan));
+      return;
+    }
+
     const activeDocId = docIdRef.current;
     setInferenceError(null);
     setBusy(true);
@@ -9551,8 +9611,6 @@ export default function App() {
     setProgress(null);
     setMessage("Starting AI upscaler…");
 
-    const w = source.width;
-    const h = source.height;
     const imgBuf = source.getContext("2d")!.getImageData(0, 0, w, h).data.buffer;
     const ortPath = new URL("ort/", window.location.href).href;
 
@@ -9570,13 +9628,29 @@ export default function App() {
           [imgBuf]
         );
         if (docIdRef.current !== activeDocId) return;
-        const outCanvas = document.createElement("canvas");
-        outCanvas.width = res.width;
-        outCanvas.height = res.height;
-        outCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+        const rawCanvas = document.createElement("canvas");
+        rawCanvas.width = res.width;
+        rawCanvas.height = res.height;
+        rawCanvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(res.rgba), res.width, res.height), 0, 0);
+
+        let outCanvas = rawCanvas;
+        if (plan.needsDownscale && (plan.targetWidth < res.width || plan.targetHeight < res.height)) {
+          const resized = document.createElement("canvas");
+          resized.width = plan.targetWidth;
+          resized.height = plan.targetHeight;
+          const resizedCtx = resized.getContext("2d")!;
+          resizedCtx.imageSmoothingEnabled = true;
+          resizedCtx.imageSmoothingQuality = "high";
+          resizedCtx.drawImage(rawCanvas, 0, 0, plan.targetWidth, plan.targetHeight);
+          outCanvas = resized;
+        }
+
         setInferenceError(null);
         setModelCacheRefreshToken(t => t + 1);
-        showComparison(source, outCanvas, "AI upscale complete. Compare or export.", "enhance");
+        const doneMsg = plan.needsDownscale
+          ? `AI upscale complete (${outCanvas.width.toLocaleString()} × ${outCanvas.height.toLocaleString()}). Compare or export.`
+          : "AI upscale complete. Compare or export.";
+        showComparison(source, outCanvas, doneMsg, "enhance");
       }
     );
   }
@@ -13473,6 +13547,105 @@ export default function App() {
                         : "Detect faces first (~0.2 MB YuNet) to preview, toggle, and tune faces before loading CodeFormer."}
                     </small>
                   )}
+                  {enhanceMode === "span2x" && (
+                    <small className="hint-text">Upscales 2× locally with SPAN super-resolution</small>
+                  )}
+                  {enhanceMode === "span4x" && (
+                    <small className="hint-text">Upscales 4× locally with ClearReality super-resolution</small>
+                  )}
+                  {(enhanceMode === "span2x" || enhanceMode === "span4x") && (
+                    <div className="insp-sub">
+                      {upscalePlan ? (
+                        <>
+                          <div className="upscale-preview-card" data-testid="upscale-size-preview">
+                            <div className="upscale-preview-row">
+                              <span className="upscale-preview-label">Output</span>
+                              <strong className="upscale-preview-dims">
+                                {upscalePlan.sourceWidth.toLocaleString()} × {upscalePlan.sourceHeight.toLocaleString()} → {upscalePlan.targetWidth.toLocaleString()} × {upscalePlan.targetHeight.toLocaleString()}
+                              </strong>
+                            </div>
+                            <div className="upscale-preview-meta">
+                              <span>
+                                {upscalePlan.targetMegapixels.toFixed(1)} MP
+                                {upscalePlan.needsDownscale ? ` (${upscalePlan.effectiveScale.toFixed(2)}×)` : ` (${upscalePlan.scale}×)`}
+                              </span>
+                              {upscalePlan.needsDownscale && (
+                                <span>Model {upscalePlan.modelOutMegapixels.toFixed(1)} MP</span>
+                              )}
+                            </div>
+                          </div>
+
+                          <label className={`check-pill ${!fileName || busy ? "disabled" : ""}`}>
+                            <input
+                              type="checkbox"
+                              checked={upscaleCustomEnabled}
+                              disabled={!fileName || busy}
+                              onChange={e => {
+                                const checked = e.target.checked;
+                                setUpscaleCustomEnabled(checked);
+                                if (checked) {
+                                  const parsed = parseCustomUpscaleWidth(upscaleCustomWidthDraft);
+                                  if (parsed === null || parsed > upscalePlan.modelOutWidth || parsed < 1) {
+                                    setUpscaleCustomWidthDraft(String(upscalePlan.modelOutWidth));
+                                  }
+                                }
+                              }}
+                            />
+                            Custom output width
+                          </label>
+
+                          {upscaleCustomEnabled && (
+                            <div className="upscale-custom-row">
+                              <label className="upscale-width-field">
+                                <span>Width (px)</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={upscalePlan.modelOutWidth}
+                                  step={1}
+                                  value={upscaleCustomWidthDraft}
+                                  disabled={!fileName || busy}
+                                  aria-label="Custom output width in pixels"
+                                  onChange={e => setUpscaleCustomWidthDraft(e.target.value)}
+                                  onBlur={() => setUpscaleCustomWidthDraft(String(upscalePlan.targetWidth))}
+                                />
+                              </label>
+                              <div className="upscale-locked-meta">
+                                <span>Height: <b>{upscalePlan.targetHeight.toLocaleString()} px</b></span>
+                                <span>Max: {upscalePlan.modelOutWidth.toLocaleString()} px</span>
+                              </div>
+                            </div>
+                          )}
+
+                          {upscalePlan.exceedsLimit && (
+                            <div className="upscale-limit-warning" role="alert">
+                              <div className="upscale-limit-warning-title">
+                                Exceeds {(MAX_OUTPUT_PIXELS / 1_000_000).toFixed(0)} MP memory guard
+                              </div>
+                              <p className="upscale-limit-warning-body">
+                                {upscalePlan.scale}× native output ({upscalePlan.modelOutWidth.toLocaleString()} × {upscalePlan.modelOutHeight.toLocaleString()} · {upscalePlan.modelOutMegapixels.toFixed(1)} MP) exceeds the {(MAX_OUTPUT_PIXELS / 1_000_000).toFixed(0)} MP limit.
+                                {upscalePlan.canFallbackTo2x
+                                  ? " Switch to 2× or crop the image first."
+                                  : " Crop the image first to reduce its dimensions."}
+                              </p>
+                              {upscalePlan.canFallbackTo2x && (
+                                <button
+                                  type="button"
+                                  className="subtle small-btn upscale-fallback-btn"
+                                  onClick={() => setEnhanceMode("span2x")}
+                                  disabled={busy}
+                                >
+                                  Switch to 2× ({(upscalePlan.sourceWidth * 2).toLocaleString()} × {(upscalePlan.sourceHeight * 2).toLocaleString()})
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <small className="hint-text">Load an image to preview output dimensions.</small>
+                      )}
+                    </div>
+                  )}
                   {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain" || enhanceMode === "colorize" || enhanceMode === "denoise" || enhanceMode === "face_restore") && (
                     <div className="insp-sub">
                       {(enhanceMode === "sharpen" || enhanceMode === "sharpen_grain") && (
@@ -13760,7 +13933,7 @@ export default function App() {
                       <button
                         className={`${showResult ? "subtle" : "primary"} full-btn`}
                         onClick={() => void enhance()}
-                        disabled={!fileName}
+                        disabled={!fileName || Boolean(upscalePlan?.exceedsLimit)}
                       >
                         {showResult ? "Re-run Enhance" : "✨ Run Enhance"}
                       </button>
