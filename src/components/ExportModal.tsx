@@ -37,6 +37,15 @@ import {
   type MetadataPolicy
 } from "../utils/imageMetadata";
 import {
+  areExportPrefsEqual,
+  isDefaultExportPrefs,
+  loadExportPrefs,
+  resetExportPrefs,
+  saveExportPrefs,
+  type ExportPrefs,
+  type ExportTargetKb
+} from "../utils/exportPrefs";
+import {
   computeAspectLockedDimensions,
   isTargetSizeSupported,
   isTransparencySupported,
@@ -117,18 +126,19 @@ export function ExportModal({
   const [decodingOriginal, setDecodingOriginal] = useState(false);
   const [compareDecodeError, setCompareDecodeError] = useState(false);
   const [comparisonCanvas, setComparisonCanvas] = useState<HTMLCanvasElement | null>(null);
-  const [format, setFormat] = useState<ExportFormat>("image/png");
+  const [initialPrefs] = useState<ExportPrefs>(() => loadExportPrefs());
+  const [format, setFormat] = useState<ExportFormat>(initialPrefs.format);
   const [selectedPreset, setSelectedPreset] = useState<PresetSelection>("0");
   const [width, setWidth] = useState(sourceCanvas.width);
   const [height, setHeight] = useState(sourceCanvas.height);
   const [widthDraft, setWidthDraft] = useState(String(sourceCanvas.width));
   const [heightDraft, setHeightDraft] = useState(String(sourceCanvas.height));
   const [lockAspect, setLockAspect] = useState(true);
-  const [resizeMode, setResizeMode] = useState<ResizeMode>("fit");
-  const [quality, setQuality] = useState(92);
-  const [bgMode, setBgMode] = useState<ExportBgMode>("transparent");
-  const [customBg, setCustomBg] = useState("#ffffff");
-  const [targetKb, setTargetKb] = useState<string>("");
+  const [resizeMode, setResizeMode] = useState<ResizeMode>(initialPrefs.resizeMode);
+  const [quality, setQuality] = useState(initialPrefs.quality);
+  const [bgMode, setBgMode] = useState<ExportBgMode>(initialPrefs.bgMode);
+  const [customBg, setCustomBg] = useState(initialPrefs.customBg);
+  const [targetKb, setTargetKb] = useState<ExportTargetKb>(initialPrefs.targetKb);
   const [internalMetadataPolicy, setInternalMetadataPolicy] = useState<MetadataPolicy>(
     controlledMetadataPolicy ?? DEFAULT_METADATA_POLICY
   );
@@ -158,6 +168,7 @@ export function ExportModal({
   const [packProgress, setPackProgress] = useState<ExportPackProgress | null>(null);
 
   const previewUrlRef = useRef<string | null>(null);
+  const lastPersistedPrefsRef = useRef<ExportPrefs>(initialPrefs);
   const cachedExportRef = useRef<CachedExport | null>(null);
   const packAbortControllerRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
@@ -249,6 +260,20 @@ export function ExportModal({
       metadataPolicy
     ]
   );
+
+  const currentPrefs: ExportPrefs = useMemo(
+    () => ({ format, quality, bgMode, customBg, resizeMode, targetKb }),
+    [format, quality, bgMode, customBg, resizeMode, targetKb]
+  );
+  const isDefaultPrefs = isDefaultExportPrefs(currentPrefs);
+
+  useEffect(() => {
+    if (areExportPrefsEqual(currentPrefs, lastPersistedPrefsRef.current)) {
+      return;
+    }
+    lastPersistedPrefsRef.current = currentPrefs;
+    saveExportPrefs(currentPrefs);
+  }, [currentPrefs]);
 
   const handleClose = useCallback(() => {
     packAbortControllerRef.current?.abort();
@@ -572,11 +597,22 @@ export function ExportModal({
     const normalized = normalizeExportOptionsForFormat(nextFormat, { targetKb, bgMode });
     setFormat(nextFormat);
     if (normalized.targetKb !== targetKb) {
-      setTargetKb(normalized.targetKb);
+      setTargetKb(normalized.targetKb as ExportTargetKb);
     }
     if (normalized.bgMode !== bgMode) {
       setBgMode(normalized.bgMode);
     }
+  }
+
+  function handleResetDefaults() {
+    const defaults = resetExportPrefs();
+    lastPersistedPrefsRef.current = defaults;
+    setFormat(defaults.format);
+    setResizeMode(defaults.resizeMode);
+    setQuality(defaults.quality);
+    setBgMode(defaults.bgMode);
+    setCustomBg(defaults.customBg);
+    setTargetKb(defaults.targetKb);
   }
 
   async function handlePackExport() {
@@ -810,7 +846,17 @@ export function ExportModal({
       <div className="modal-card" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
         <div className="modal-head">
           <strong id="export-modal-title">Export Image</strong>
-          <button className="subtle small-btn" onClick={handleClose} aria-label="Close export modal">✕</button>
+          <div className="modal-head-actions">
+            <button
+              type="button"
+              className="subtle small-btn"
+              onClick={handleResetDefaults}
+              disabled={exporting || isDefaultPrefs}
+            >
+              Reset defaults
+            </button>
+            <button type="button" className="subtle small-btn" onClick={handleClose} aria-label="Close export modal">✕</button>
+          </div>
         </div>
 
         <div className="modal-body">
@@ -1132,7 +1178,7 @@ export function ExportModal({
               <select
                 value={targetSizeSupported ? targetKb : ""}
                 disabled={!targetSizeSupported || exporting}
-                onChange={e => setTargetKb(e.target.value)}
+                onChange={e => setTargetKb(e.target.value as ExportTargetKb)}
               >
                 <option value="">No limit</option>
                 <option value="500">Under 500 KB</option>
