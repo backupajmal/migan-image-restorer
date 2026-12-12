@@ -5,12 +5,16 @@ import {
   clearAllSessions,
   clearSessionRecord,
   deleteSessionById,
+  duplicateSession,
   estimateSessionBytes,
   extractSessionSummary,
   formatRelativeTime,
+  formatStorageMb,
+  generateDuplicateFileName,
   listSessionSummaries,
   loadSessionById,
   migrateLegacyActiveSession,
+  renameSession,
   saveSessionRecord,
   SESSION_DB_VERSION,
   SESSION_STORE_NAME,
@@ -1021,5 +1025,186 @@ describe("sessionStorage dual-store summaries", () => {
     expect(loaded?.editStates.length).toBe(1);
     expect(lib.summaries.length).toBe(1);
     expect(lib.summaries[0].estimatedBytes).toBe(estimateSessionBytes(loaded!));
+  });
+
+  it("renames a project atomically across both stores while preserving savedAt and edit history", async () => {
+    const mock = createVersionedMultiStoreIndexedDB();
+    const originalSavedAt = 1_700_000_123_456;
+    const session: PersistedSession = {
+      ...makeSession([8_000, 9_000, 10_000], 2),
+      id: "rename-proj",
+      savedAt: originalSavedAt,
+      document: {
+        ...makeSession([8_000, 9_000, 10_000], 2).document,
+        id: "rename-proj",
+        original: { fileName: "pasted-image.png", width: 800, height: 600, format: "image/png" }
+      }
+    };
+    await saveSessionRecord(session, { indexedDBFactory: mock.factory });
+
+    // Rejects empty or whitespace-only names without touching IndexedDB
+    mock.resetStats();
+    const emptyRes = await renameSession("rename-proj", "   ", mock.factory);
+    expect(emptyRes.ok).toBe(false);
+    if (!emptyRes.ok) {
+      expect(emptyRes.reason).toBe("invalid");
+    }
+    expect(mock.stats.openCalls).toBe(0);
+
+    // Trims whitespace and updates both stores atomically
+    const res = await renameSession("rename-proj", "  hero-banner-v1.png  ", mock.factory);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.fileName).toBe("hero-banner-v1.png");
+      expect(res.summary.fileName).toBe("hero-banner-v1.png");
+      expect(res.summary.savedAt).toBe(originalSavedAt);
+    }
+
+    expect(
+      mock.stats.transactions.some(
+        t =>
+          t.mode === "readwrite" &&
+          t.stores.includes(SESSION_STORE_NAME) &&
+          t.stores.includes(SESSION_SUMMARY_STORE_NAME)
+      )
+    ).toBe(true);
+
+    const loaded = await loadSessionById("rename-proj", mock.factory);
+    expect(loaded?.document.original.fileName).toBe("hero-banner-v1.png");
+    expect(loaded?.savedAt).toBe(originalSavedAt);
+    expect(loaded?.editStates.length).toBe(3);
+    expect(loaded?.editStateIdx).toBe(2);
+
+    const lib = await listSessionSummaries(mock.factory);
+    expect(lib.summaries.length).toBe(1);
+    expect(lib.summaries[0].fileName).toBe("hero-banner-v1.png");
+    expect(lib.summaries[0].savedAt).toBe(originalSavedAt);
+
+    // Returns not_found for missing ID
+    const missingRes = await renameSession("does-not-exist", "new-name.png", mock.factory);
+    expect(missingRes.ok).toBe(false);
+    if (!missingRes.ok) {
+      expect(missingRes.reason).toBe("not_found");
+    }
+  });
+
+  it("generates non-colliding copy names across extensions, existing copies, and case variants", () => {
+    expect(generateDuplicateFileName("hero-banner-v1.png", ["hero-banner-v1.png"])).toBe(
+      "hero-banner-v1 (copy).png"
+    );
+    expect(
+      generateDuplicateFileName("hero-banner-v1.png", [
+        "hero-banner-v1.png",
+        "hero-banner-v1 (copy).png"
+      ])
+    ).toBe("hero-banner-v1 (copy 2).png");
+    expect(
+      generateDuplicateFileName("hero-banner-v1 (copy).png", [
+        "hero-banner-v1.png",
+        "HERO-BANNER-V1 (COPY).PNG",
+        "hero-banner-v1 (copy 2).png"
+      ])
+    ).toBe("hero-banner-v1 (copy 3).png");
+    expect(generateDuplicateFileName("untitled", ["untitled"])).toBe("untitled (copy)");
+    expect(generateDuplicateFileName(".hidden", [".hidden"])).toBe(".hidden (copy)");
+  });
+
+  it("duplicates a project with collision numbering and atomic dual-store consistency", async () => {
+    const mock = createVersionedMultiStoreIndexedDB();
+    const originalSavedAt = 1_700_000_000_000;
+    const source: PersistedSession = {
+      ...makeSession([8_000, 12_000], 1),
+      id: "src-proj",
+      savedAt: originalSavedAt,
+      document: {
+        ...makeSession([8_000, 12_000], 1).document,
+        id: "src-proj",
+        original: { fileName: "hero-banner-v1.png", width: 800, height: 600, format: "image/png" }
+      }
+    };
+    await saveSessionRecord(source, { indexedDBFactory: mock.factory, budgetBytes: 500_000 });
+
+    const firstDup = await duplicateSession("src-proj", {
+      indexedDBFactory: mock.factory,
+      budgetBytes: 500_000
+    });
+    expect(firstDup.ok).toBe(true);
+    if (!firstDup.ok) return;
+
+    expect(firstDup.session.id).not.toBe("src-proj");
+    expect(firstDup.session.document.id).toBe(firstDup.session.id);
+    expect(firstDup.summary.fileName).toBe("hero-banner-v1 (copy).png");
+    expect(firstDup.session.savedAt).toBeGreaterThan(originalSavedAt);
+    expect(firstDup.session.editStates.length).toBe(2);
+
+    const secondDup = await duplicateSession("src-proj", {
+      indexedDBFactory: mock.factory,
+      budgetBytes: 500_000
+    });
+    expect(secondDup.ok).toBe(true);
+    if (!secondDup.ok) return;
+
+    expect(secondDup.session.id).not.toBe("src-proj");
+    expect(secondDup.session.id).not.toBe(firstDup.session.id);
+    expect(secondDup.summary.fileName).toBe("hero-banner-v1 (copy 2).png");
+
+    // Both stores contain all 3 projects and original is untouched
+    expect(mock.stores.get(SESSION_STORE_NAME)?.size).toBe(3);
+    expect(mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.size).toBe(3);
+    const reloadedSrc = await loadSessionById("src-proj", mock.factory);
+    expect(reloadedSrc?.document.original.fileName).toBe("hero-banner-v1.png");
+    expect(reloadedSrc?.savedAt).toBe(originalSavedAt);
+  });
+
+  it("rejects duplicateSession when copy exceeds storage budget without trimming existing projects", async () => {
+    const mock = createVersionedMultiStoreIndexedDB();
+    const otherProj: PersistedSession = {
+      ...makeSession([10_000, 10_000, 10_000], 2),
+      id: "other-proj",
+      savedAt: 1_700_000_000_000,
+      document: {
+        ...makeSession([10_000, 10_000, 10_000], 2).document,
+        id: "other-proj",
+        original: { fileName: "other.png", width: 800, height: 600, format: "image/png" }
+      }
+    };
+    const bigProj: PersistedSession = {
+      ...makeSession([15_000, 15_000], 1),
+      id: "big-proj",
+      savedAt: 1_700_000_100_000,
+      document: {
+        ...makeSession([15_000, 15_000], 1).document,
+        id: "big-proj",
+        original: { fileName: "big-photo.png", width: 800, height: 600, format: "image/png" }
+      }
+    };
+
+    const budgetBytes = 80_000;
+    await saveSessionRecord(otherProj, { indexedDBFactory: mock.factory, budgetBytes });
+    await saveSessionRecord(bigProj, { indexedDBFactory: mock.factory, budgetBytes });
+
+    // Existing total is ~63 KB; duplicating bigProj (~31.5 KB) would require ~94.5 KB > 80 KB budget
+    mock.resetStats();
+    const dupRes = await duplicateSession("big-proj", {
+      indexedDBFactory: mock.factory,
+      budgetBytes
+    });
+
+    expect(dupRes.ok).toBe(false);
+    if (!dupRes.ok) {
+      expect(dupRes.reason).toBe("quota");
+      expect(dupRes.requiredBytes).toBe(estimateSessionBytes(bigProj));
+      expect(dupRes.budgetBytes).toBe(budgetBytes);
+      expect(dupRes.availableBytes).toBeLessThan(dupRes.requiredBytes!);
+      expect(dupRes.message).toContain("big-photo.png");
+      expect(dupRes.message).toContain(formatStorageMb(dupRes.requiredBytes!));
+    }
+
+    // No writes occurred and otherProj's 3 edit states remain completely intact (not trimmed!)
+    expect(mock.stats.putCalls[SESSION_STORE_NAME] ?? 0).toBe(0);
+    expect(mock.stores.get(SESSION_STORE_NAME)?.size).toBe(2);
+    expect(mock.stores.get(SESSION_SUMMARY_STORE_NAME)?.size).toBe(2);
+    const reloadedOther = await loadSessionById("other-proj", mock.factory);
+    expect(reloadedOther?.editStates.length).toBe(3);
   });
 });

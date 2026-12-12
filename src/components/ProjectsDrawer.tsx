@@ -1,14 +1,36 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { SessionSummary } from "../types/document";
 import { resolveReturnFocusTarget, trapFocusOnTab } from "../utils/focusTrap";
-import { formatRelativeTime } from "../utils/sessionStorage";
+import { formatRelativeTime, formatStorageMb } from "../utils/sessionStorage";
 
-function formatStorageMb(bytes: number): string {
-  const mb = bytes / (1024 * 1024);
-  if (mb >= 10) return `${mb.toFixed(1)} MB`;
-  if (mb >= 0.1) return `${mb.toFixed(1)} MB`;
-  if (bytes === 0) return "0 MB";
-  return `${Math.max(0.1, mb).toFixed(1)} MB`;
+export type ProjectSortMode = "recent" | "name" | "largest";
+
+export function filterAndSortProjects(
+  projects: SessionSummary[],
+  query: string,
+  sortMode: ProjectSortMode
+): SessionSummary[] {
+  const normalizedQuery = query.trim().toLowerCase();
+  const filtered = normalizedQuery
+    ? projects.filter(project => project.fileName.toLowerCase().includes(normalizedQuery))
+    : [...projects];
+
+  filtered.sort((a, b) => {
+    if (sortMode === "name") {
+      const cmp = a.fileName.localeCompare(b.fileName, undefined, {
+        sensitivity: "base",
+        numeric: true
+      });
+      return cmp !== 0 ? cmp : b.savedAt - a.savedAt;
+    }
+    if (sortMode === "largest") {
+      const diff = b.estimatedBytes - a.estimatedBytes;
+      return diff !== 0 ? diff : b.savedAt - a.savedAt;
+    }
+    return b.savedAt - a.savedAt;
+  });
+
+  return filtered;
 }
 
 function ProjectThumbnail({
@@ -55,6 +77,8 @@ interface ProjectsDrawerProps {
   disabled: boolean;
   onClose: () => void;
   onOpenProject: (id: string) => void;
+  onRenameProject: (id: string, newName: string) => Promise<boolean> | void;
+  onDuplicateProject: (id: string) => void;
   onExportProject: (id: string) => void;
   onDeleteProject: (id: string) => void;
   onImportClick: () => void;
@@ -72,6 +96,8 @@ export function ProjectsDrawer({
   disabled,
   onClose,
   onOpenProject,
+  onRenameProject,
+  onDuplicateProject,
   onExportProject,
   onDeleteProject,
   onImportClick,
@@ -79,14 +105,31 @@ export function ProjectsDrawer({
 }: ProjectsDrawerProps) {
   const [now, setNow] = useState<number>(() => Date.now());
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [sortMode, setSortMode] = useState<ProjectSortMode>("recent");
+  const [renamingProjectId, setRenamingProjectId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [savingRename, setSavingRename] = useState(false);
   const drawerRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
+
+  const visibleProjects = useMemo(
+    () => filterAndSortProjects(projects, searchQuery, sortMode),
+    [projects, searchQuery, sortMode]
+  );
 
   useEffect(() => {
     if (!open) {
       setConfirmingDeleteId(null);
+      setRenamingProjectId(null);
+      setRenameDraft("");
+      setSavingRename(false);
+      setSearchQuery("");
+      setSortMode("recent");
       return;
     }
     setNow(Date.now());
@@ -133,12 +176,27 @@ export function ProjectsDrawer({
   useEffect(() => {
     if (disabled) {
       setConfirmingDeleteId(null);
+      setRenamingProjectId(null);
+      setRenameDraft("");
       return;
     }
     if (confirmingDeleteId && !projects.some(project => project.id === confirmingDeleteId)) {
       setConfirmingDeleteId(null);
     }
-  }, [disabled, projects, confirmingDeleteId]);
+    if (renamingProjectId && !projects.some(project => project.id === renamingProjectId)) {
+      setRenamingProjectId(null);
+      setRenameDraft("");
+    }
+  }, [disabled, projects, confirmingDeleteId, renamingProjectId]);
+
+  useEffect(() => {
+    if (!renamingProjectId) return;
+    const input = renameInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [renamingProjectId]);
 
   useEffect(() => {
     if (!open) return;
@@ -146,6 +204,11 @@ export function ProjectsDrawer({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        if (renamingProjectId !== null) {
+          setRenamingProjectId(null);
+          setRenameDraft("");
+          return;
+        }
         onClose();
         return;
       }
@@ -155,9 +218,39 @@ export function ProjectsDrawer({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose]);
+  }, [open, onClose, renamingProjectId]);
 
   if (!open) return null;
+
+  const startRename = (project: SessionSummary) => {
+    setConfirmingDeleteId(null);
+    setRenamingProjectId(project.id);
+    setRenameDraft(project.fileName);
+  };
+
+  const cancelRename = () => {
+    setRenamingProjectId(null);
+    setRenameDraft("");
+  };
+
+  const commitRename = async (project: SessionSummary) => {
+    const trimmed = renameDraft.trim();
+    if (!trimmed || savingRename) return;
+    if (trimmed === project.fileName) {
+      cancelRename();
+      return;
+    }
+    setSavingRename(true);
+    try {
+      const ok = await onRenameProject(project.id, trimmed);
+      if (ok !== false) {
+        setRenamingProjectId(null);
+        setRenameDraft("");
+      }
+    } finally {
+      setSavingRename(false);
+    }
+  };
 
   const safeBudget = Math.max(1, budgetBytes);
   const usedPct = Math.min(100, (totalBytes / safeBudget) * 100);
@@ -224,6 +317,74 @@ export function ProjectsDrawer({
           </div>
         </div>
 
+        <div className="projects-toolbar">
+          <div className="projects-search-wrap">
+            <svg
+              className="projects-search-icon"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+            </svg>
+            <input
+              ref={searchInputRef}
+              type="text"
+              className="projects-search-input"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              placeholder="Search projects…"
+              aria-label="Search projects"
+            />
+            {searchQuery.length > 0 && (
+              <button
+                type="button"
+                className="projects-search-clear"
+                onClick={() => {
+                  setSearchQuery("");
+                  searchInputRef.current?.focus();
+                }}
+                aria-label="Clear search"
+                title="Clear search"
+              >
+                ×
+              </button>
+            )}
+          </div>
+          <div className="projects-sort-wrap">
+            <select
+              className="projects-sort-select"
+              value={sortMode}
+              onChange={e => setSortMode(e.target.value as ProjectSortMode)}
+              aria-label="Sort projects"
+            >
+              <option value="recent">Sort: Recent</option>
+              <option value="name">Sort: Name</option>
+              <option value="largest">Sort: Largest</option>
+            </select>
+            <svg
+              className="projects-sort-chevron"
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M19 9l-7 7-7-7" />
+            </svg>
+          </div>
+        </div>
+
         <div className="projects-drawer-list">
           {projects.length === 0 ? (
             <div className="projects-empty">
@@ -233,11 +394,29 @@ export function ProjectsDrawer({
                 <code>.kroma</code> archive from another device.
               </p>
             </div>
+          ) : visibleProjects.length === 0 ? (
+            <div className="projects-empty">
+              <strong>No matching projects</strong>
+              <p>
+                No saved projects match &ldquo;{searchQuery.trim()}&rdquo;.
+              </p>
+              <button
+                type="button"
+                className="projects-empty-clear-btn"
+                onClick={() => {
+                  setSearchQuery("");
+                  searchInputRef.current?.focus();
+                }}
+              >
+                Clear search
+              </button>
+            </div>
           ) : (
-            projects.map(project => {
+            visibleProjects.map(project => {
               const isActive = project.id === activeProjectId;
               const isBusy = busyProjectId === project.id;
               const isConfirming = confirmingDeleteId === project.id;
+              const isRenaming = renamingProjectId === project.id;
               const strokeLabel =
                 project.maskActionCount === 1
                   ? "1 mask stroke"
@@ -256,15 +435,82 @@ export function ProjectsDrawer({
                       size="drawer"
                     />
                     <div className="project-card-meta">
-                      <div className="project-card-title-row">
-                        <h3 className="project-card-name" title={project.fileName}>
-                          {project.fileName}
-                        </h3>
-                        {isActive && <span className="project-active-badge">Active</span>}
-                      </div>
+                      {isRenaming ? (
+                        <div className="project-rename-row">
+                          <input
+                            ref={renameInputRef}
+                            type="text"
+                            className="project-rename-input"
+                            aria-label={`Project name for ${project.fileName}`}
+                            value={renameDraft}
+                            onChange={e => setRenameDraft(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void commitRename(project);
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                cancelRename();
+                              }
+                            }}
+                            disabled={disabled || isBusy || savingRename}
+                          />
+                          <button
+                            type="button"
+                            className="primary project-rename-save-btn"
+                            onClick={() => void commitRename(project)}
+                            disabled={disabled || isBusy || savingRename || renameDraft.trim().length === 0}
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            className="project-rename-cancel-btn"
+                            onClick={cancelRename}
+                            disabled={savingRename}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="project-card-title-row">
+                          <div className="project-card-title-main">
+                            <h3 className="project-card-name" title={project.fileName}>
+                              {project.fileName}
+                            </h3>
+                            {isActive && <span className="project-active-badge">Active</span>}
+                          </div>
+                          <button
+                            type="button"
+                            className="project-rename-btn"
+                            onClick={() => startRename(project)}
+                            disabled={disabled || isBusy}
+                            aria-label={`Rename ${project.fileName}`}
+                            title={`Rename ${project.fileName}`}
+                          >
+                            <svg
+                              width="13"
+                              height="13"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              aria-hidden="true"
+                            >
+                              <path d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
+                            </svg>
+                          </button>
+                        </div>
+                      )}
                       <p className="project-card-details">
                         {project.width.toLocaleString()} × {project.height.toLocaleString()} ·{" "}
-                        {strokeLabel} · Saved {savedLabel}
+                        <span className="project-card-size">
+                          {formatStorageMb(project.estimatedBytes)}
+                        </span>{" "}
+                        · {strokeLabel} · Saved {savedLabel}
                       </p>
                     </div>
                   </div>
@@ -309,6 +555,15 @@ export function ProjectsDrawer({
                       </button>
                       <button
                         type="button"
+                        className="project-duplicate-btn"
+                        onClick={() => onDuplicateProject(project.id)}
+                        disabled={disabled || isBusy}
+                        aria-label={`Duplicate ${project.fileName}`}
+                      >
+                        Duplicate
+                      </button>
+                      <button
+                        type="button"
                         className="project-export-btn"
                         onClick={() => onExportProject(project.id)}
                         disabled={disabled || isBusy}
@@ -319,7 +574,10 @@ export function ProjectsDrawer({
                       <button
                         type="button"
                         className="project-delete-btn"
-                        onClick={() => setConfirmingDeleteId(project.id)}
+                        onClick={() => {
+                          if (isRenaming) cancelRename();
+                          setConfirmingDeleteId(project.id);
+                        }}
                         disabled={disabled || isBusy}
                         aria-label={`Delete ${project.fileName}`}
                         title={`Delete ${project.fileName}`}

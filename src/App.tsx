@@ -206,10 +206,12 @@ import {
   createThumbnailBlob,
   DEFAULT_STORAGE_BUDGET_BYTES,
   deleteSessionById,
+  duplicateSession,
   generateProjectId,
   listSessionSummaries,
   loadSessionById,
   migrateLegacyActiveSession,
+  renameSession,
   saveSessionRecord
 } from "./utils/sessionStorage";
 import {
@@ -522,6 +524,7 @@ export default function App() {
   const pendingAutosaveRef = useRef<boolean>(false);
   const deletedActiveProjectRef = useRef<boolean>(false);
   const deleteUndoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const projectToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasUnsavedChangesRef = useRef<boolean>(false);
   const workspaceRef = useRef<WorkspaceTab>("restore");
   const showResultRef = useRef<boolean>(false);
@@ -542,6 +545,11 @@ export default function App() {
   const [deletedProjectUndo, setDeletedProjectUndo] = useState<{
     record: PersistedSession;
     wasActive: boolean;
+    token: number;
+  } | null>(null);
+  const [projectToast, setProjectToast] = useState<{
+    kind: "error" | "info";
+    message: string;
     token: number;
   } | null>(null);
   const [pendingOpenGuard, setPendingOpenGuard] = useState<
@@ -1944,6 +1952,10 @@ export default function App() {
         clearTimeout(deleteUndoTimerRef.current);
         deleteUndoTimerRef.current = null;
       }
+      if (projectToastTimerRef.current) {
+        clearTimeout(projectToastTimerRef.current);
+        projectToastTimerRef.current = null;
+      }
       batchAbortRef.current?.abort();
       requestControllerRef.current?.dispose();
       requestControllerRef.current = null;
@@ -2821,6 +2833,86 @@ export default function App() {
     } else {
       setStatus("error");
       setMessage(res.message || "Could not restore deleted project.");
+    }
+  }
+
+  function showProjectToast(kind: "error" | "info", toastMessage: string) {
+    if (projectToastTimerRef.current) {
+      clearTimeout(projectToastTimerRef.current);
+      projectToastTimerRef.current = null;
+    }
+    const token = Date.now();
+    setProjectToast({ kind, message: toastMessage, token });
+    projectToastTimerRef.current = setTimeout(() => {
+      projectToastTimerRef.current = null;
+      setProjectToast(curr => (curr?.token === token ? null : curr));
+    }, kind === "error" ? 8_000 : 4_500);
+  }
+
+  function dismissProjectToast() {
+    if (projectToastTimerRef.current) {
+      clearTimeout(projectToastTimerRef.current);
+      projectToastTimerRef.current = null;
+    }
+    setProjectToast(null);
+  }
+
+  async function renameSavedProject(id: string, newName: string): Promise<boolean> {
+    if (busy || projectBusyId) return false;
+    setProjectBusyId(id);
+    try {
+      const res = await renameSession(id, newName);
+      if (!res.ok) {
+        setStatus("error");
+        setMessage(res.message);
+        showProjectToast("error", res.message);
+        return false;
+      }
+      if (docRef.current?.id === id) {
+        docRef.current.original.fileName = res.fileName;
+        setFileName(res.fileName);
+      }
+      await refreshProjectLibrary();
+      setStatus("ready");
+      setMessage(`Renamed project to ${res.fileName}.`);
+      return true;
+    } catch {
+      const errMsg = "Could not rename project in local storage.";
+      setStatus("error");
+      setMessage(errMsg);
+      showProjectToast("error", errMsg);
+      return false;
+    } finally {
+      setProjectBusyId(null);
+    }
+  }
+
+  async function duplicateSavedProject(id: string) {
+    if (busy || projectBusyId) return;
+    setProjectBusyId(id);
+    try {
+      if (id === docRef.current?.id) {
+        await flushActiveSession();
+      }
+      const res = await duplicateSession(id);
+      if (!res.ok) {
+        setStatus("error");
+        setMessage(res.message);
+        showProjectToast("error", res.message);
+        return;
+      }
+      await refreshProjectLibrary();
+      setStatus("ready");
+      const okMsg = `Duplicated project as ${res.summary.fileName}.`;
+      setMessage(okMsg);
+      showProjectToast("info", okMsg);
+    } catch {
+      const errMsg = "Could not duplicate project in local storage.";
+      setStatus("error");
+      setMessage(errMsg);
+      showProjectToast("error", errMsg);
+    } finally {
+      setProjectBusyId(null);
     }
   }
 
@@ -9527,10 +9619,32 @@ export default function App() {
         disabled={busy}
         onClose={closeProjectsDrawer}
         onOpenProject={id => { void openSavedProject(id); }}
+        onRenameProject={(id, newName) => renameSavedProject(id, newName)}
+        onDuplicateProject={id => { void duplicateSavedProject(id); }}
         onExportProject={id => { void exportProjectArchiveById(id); }}
         onDeleteProject={id => { void deleteSavedProject(id); }}
         onImportClick={() => kromaFileRef.current?.click()}
       />
+      {projectToast && (
+        <div
+          className={`project-toast${projectToast.kind === "error" ? " error" : ""}`}
+          role={projectToast.kind === "error" ? "alert" : "status"}
+          aria-live={projectToast.kind === "error" ? "assertive" : "polite"}
+          aria-atomic="true"
+        >
+          <div className="project-toast-body">
+            <span className="project-toast-msg">{projectToast.message}</span>
+            <button
+              type="button"
+              className="project-toast-close"
+              onClick={dismissProjectToast}
+              aria-label="Dismiss notification"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
       {deletedProjectUndo && (
         <div
           className="undo-toast"

@@ -23,6 +23,30 @@ export type SaveSessionResult =
     }
   | { ok: false; reason: "quota" | "unavailable" | "error"; message: string };
 
+export type RenameSessionResult =
+  | {
+      ok: true;
+      fileName: string;
+      summary: SessionSummary;
+    }
+  | { ok: false; reason: "invalid" | "not_found" | "unavailable" | "error"; message: string };
+
+export type DuplicateSessionResult =
+  | {
+      ok: true;
+      session: PersistedSession;
+      summary: SessionSummary;
+      totalBytes: number;
+    }
+  | {
+      ok: false;
+      reason: "not_found" | "quota" | "unavailable" | "error";
+      message: string;
+      requiredBytes?: number;
+      availableBytes?: number;
+      budgetBytes?: number;
+    };
+
 export interface SaveSessionOptions {
   budgetBytes?: number;
   indexedDBFactory?: IDBFactory | null;
@@ -773,6 +797,231 @@ export async function loadSessionById(
     return await getRecordById(db, id);
   } catch {
     return null;
+  } finally {
+    db.close();
+  }
+}
+
+export function formatStorageMb(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 10) return `${mb.toFixed(1)} MB`;
+  if (mb >= 0.1) return `${mb.toFixed(1)} MB`;
+  if (bytes === 0) return "0 MB";
+  return `${Math.max(0.1, mb).toFixed(1)} MB`;
+}
+
+export function generateDuplicateFileName(
+  fileName: string,
+  existingNames: Iterable<string>
+): string {
+  const trimmed = fileName.trim() || "untitled";
+  const lastDot = trimmed.lastIndexOf(".");
+  const hasExt = lastDot > 0 && lastDot < trimmed.length - 1;
+  const rawBase = hasExt ? trimmed.slice(0, lastDot) : trimmed;
+  const ext = hasExt ? trimmed.slice(lastDot) : "";
+  const stem = rawBase.replace(/\s+\(copy(?:\s+\d+)?\)$/i, "");
+
+  const taken = new Set<string>();
+  for (const name of existingNames) {
+    taken.add(name.trim().toLowerCase());
+  }
+
+  const firstCandidate = `${stem} (copy)${ext}`;
+  if (!taken.has(firstCandidate.toLowerCase())) {
+    return firstCandidate;
+  }
+
+  let index = 2;
+  while (true) {
+    const candidate = `${stem} (copy ${index})${ext}`;
+    if (!taken.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+    index += 1;
+  }
+}
+
+export async function renameSession(
+  id: string,
+  newFileName: string,
+  overrideFactory?: IDBFactory | null
+): Promise<RenameSessionResult> {
+  const trimmed = newFileName.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      reason: "invalid",
+      message: "Project name cannot be empty."
+    };
+  }
+
+  let db: IDBDatabase;
+  try {
+    db = await openSessionDb(overrideFactory);
+  } catch (err) {
+    if (isUnavailableError(err)) {
+      return {
+        ok: false,
+        reason: "unavailable",
+        message: "Browser local storage (IndexedDB) is unavailable."
+      };
+    }
+    return {
+      ok: false,
+      reason: "error",
+      message: "Could not open local project storage."
+    };
+  }
+
+  try {
+    const existing = await getRecordById(db, id);
+    if (!existing) {
+      return {
+        ok: false,
+        reason: "not_found",
+        message: "Saved project could not be found in local storage."
+      };
+    }
+
+    const updated: PersistedSession = {
+      ...existing,
+      document: {
+        ...existing.document,
+        original: {
+          ...existing.document.original,
+          fileName: trimmed
+        }
+      }
+    };
+
+    await putRecord(db, updated);
+    return {
+      ok: true,
+      fileName: trimmed,
+      summary: extractSessionSummary(updated)
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: isUnavailableError(err) ? "unavailable" : "error",
+      message: "Could not rename project in local storage."
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export async function duplicateSession(
+  sourceId: string,
+  options?: SaveSessionOptions
+): Promise<DuplicateSessionResult> {
+  let db: IDBDatabase;
+  try {
+    db = await openSessionDb(options?.indexedDBFactory);
+  } catch (err) {
+    if (isUnavailableError(err)) {
+      return {
+        ok: false,
+        reason: "unavailable",
+        message: "Browser local storage (IndexedDB) is unavailable."
+      };
+    }
+    return {
+      ok: false,
+      reason: "error",
+      message: "Could not open local project storage."
+    };
+  }
+
+  try {
+    const budget = await resolveStorageBudget(options?.budgetBytes);
+    const source = await getRecordById(db, sourceId);
+    if (!source) {
+      return {
+        ok: false,
+        reason: "not_found",
+        message: "Saved project could not be found to duplicate."
+      };
+    }
+
+    let existingTotalBytes = 0;
+    let existingNames: string[] = [];
+    if (hasSummaryStore(db)) {
+      const summaries = await getAllSummaryRecords(db);
+      existingTotalBytes = summaries.reduce((sum, s) => sum + s.estimatedBytes, 0);
+      existingNames = summaries.map(s => s.fileName);
+    } else {
+      const records = await getAllRecords(db);
+      existingTotalBytes = records.reduce((sum, r) => sum + estimateSessionBytes(r), 0);
+      existingNames = records.map(r => r.document.original.fileName);
+    }
+
+    const newId = generateProjectId();
+    const copyName = generateDuplicateFileName(source.document.original.fileName, existingNames);
+    const copy: PersistedSession = {
+      ...source,
+      id: newId,
+      savedAt: Date.now(),
+      document: {
+        ...source.document,
+        id: newId,
+        original: {
+          ...source.document.original,
+          fileName: copyName
+        },
+        working: {
+          ...source.document.working,
+          ...(source.document.working.crop ? { crop: { ...source.document.working.crop } } : {})
+        },
+        operations: source.document.operations.map(op => ({ ...op })),
+        mask: {
+          ...source.document.mask,
+          commands: [...source.document.mask.commands]
+        }
+      },
+      editStates: source.editStates.map(s => ({ ...s })),
+      ...(source.result ? { result: { ...source.result } } : {})
+    };
+
+    const copyBytes = estimateSessionBytes(copy);
+    const availableBytes = Math.max(0, budget - existingTotalBytes);
+    if (existingTotalBytes + copyBytes > budget) {
+      const neededBytes = existingTotalBytes + copyBytes - budget;
+      return {
+        ok: false,
+        reason: "quota",
+        requiredBytes: copyBytes,
+        availableBytes,
+        budgetBytes: budget,
+        message: `Cannot duplicate "${source.document.original.fileName}" (${formatStorageMb(copyBytes)}): only ${formatStorageMb(availableBytes)} of ${formatStorageMb(budget)} free. Free at least ${formatStorageMb(neededBytes)} to duplicate.`
+      };
+    }
+
+    try {
+      await putRecord(db, copy);
+      return {
+        ok: true,
+        session: copy,
+        summary: extractSessionSummary(copy),
+        totalBytes: existingTotalBytes + copyBytes
+      };
+    } catch (err) {
+      if (isQuotaError(err)) {
+        return {
+          ok: false,
+          reason: "quota",
+          requiredBytes: copyBytes,
+          availableBytes,
+          budgetBytes: budget,
+          message: `Browser storage quota reached while duplicating "${source.document.original.fileName}" (${formatStorageMb(copyBytes)} needed). Delete an older project to free space.`
+        };
+      }
+      return {
+        ok: false,
+        reason: isUnavailableError(err) ? "unavailable" : "error",
+        message: "Could not duplicate project in local storage."
+      };
+    }
   } finally {
     db.close();
   }
