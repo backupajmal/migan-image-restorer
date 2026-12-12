@@ -4,7 +4,9 @@ import type { Rect } from "../utils/maskRoi";
 import {
   applyMorphToRoiRgba,
   computeColorRangeMask,
-  computeFloodFillMask
+  computeFloodFillMask,
+  createFloodFillScratch,
+  type FloodFillScratch
 } from "../utils/maskSelection";
 
 export type MaskWorkerRequest =
@@ -86,22 +88,31 @@ export type MaskWorkerPostMessage = (msg: MaskWorkerResponse, transfer?: Transfe
 
 export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
   let cachedImage: CachedSourceImage | null = null;
+  let floodFillScratch: FloodFillScratch | null = null;
 
   return (event: MessageEvent<MaskWorkerRequest>) => {
     const msg = event.data;
     try {
       if (msg.type === "setSourceImage") {
+        const dimensionsChanged =
+          !cachedImage ||
+          cachedImage.width !== msg.width ||
+          cachedImage.height !== msg.height;
         cachedImage = {
           imageVersion: msg.imageVersion,
           rgba: new Uint8ClampedArray(msg.imageRgba),
           width: msg.width,
           height: msg.height
         };
+        if (dimensionsChanged || !floodFillScratch) {
+          floodFillScratch = createFloodFillScratch(msg.width * msg.height);
+        }
         return;
       }
 
       if (msg.type === "clearSourceImage") {
         cachedImage = null;
+        floodFillScratch = null;
         return;
       }
 
@@ -154,6 +165,10 @@ export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
           return;
         }
 
+        if (msg.type === "floodFill" && !floodFillScratch) {
+          floodFillScratch = createFloodFillScratch(cachedImage.width * cachedImage.height);
+        }
+
         const patch =
           msg.type === "floodFill"
             ? computeFloodFillMask(
@@ -162,7 +177,8 @@ export function createMaskWorkerHandler(postMessage: MaskWorkerPostMessage) {
                 cachedImage.height,
                 msg.seedX,
                 msg.seedY,
-                msg.tolerance
+                msg.tolerance,
+                floodFillScratch ?? undefined
               )
             : computeColorRangeMask(
                 cachedImage.rgba,
