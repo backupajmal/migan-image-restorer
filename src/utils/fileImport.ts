@@ -24,7 +24,6 @@ export interface FileLike {
   type: string;
 }
 
-<<<<<<< HEAD
 const RAW_EXTENSION_LABELS: Record<string, string> = {
   cr2: "Canon RAW (CR2)",
   cr3: "Canon RAW (CR3)",
