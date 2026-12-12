@@ -20,7 +20,23 @@ import {
   type BatchWatermarkLayout,
   type BatchWatermarkPosition
 } from "../utils/batchRunner";
-import { formatBytes, type ExportFormat } from "../utils/exportImage";
+import {
+  encodeCanvas,
+  extensionForFormat,
+  formatBytes,
+  type ExportFormat
+} from "../utils/exportImage";
+import {
+  clampSplitPercent,
+  composeComparisonCanvas,
+  decodeBlobToCanvas,
+  releaseCanvas
+} from "../utils/comparisonExport";
+import {
+  formatMetadataPolicyDescription,
+  formatMetadataPolicyShortLabel,
+  type MetadataPolicy
+} from "../utils/imageMetadata";
 import {
   isTargetSizeSupported,
   isTransparencySupported,
@@ -28,14 +44,24 @@ import {
   parseDimensionDraft
 } from "../utils/exportValidation";
 import { type ColorPreset } from "../utils/colorPresets";
+import { isSupportedImageFile } from "../utils/fileImport";
+import {
+  BATCH_CUTOUT_SUMMARY,
+  ENHANCE_MODE_ORDER,
+  getEnhanceModeLabel
+} from "../utils/uiCopy";
 import {
   DEFAULT_ADJUSTMENTS,
+  getDefaultAdjustmentValue,
   isDefaultCurves,
   isDefaultHsl,
   isDefaultLevels,
+  isDefaultLut,
   type AdjustmentValues,
+  type NumericAdjustmentKey,
   type ResizeMode
 } from "../utils/imageOps";
+import { type Lut3DMetadata } from "../utils/lutStorage";
 
 interface BatchWorkspaceProps {
   items: BatchQueueItem[];
@@ -43,20 +69,27 @@ interface BatchWorkspaceProps {
   presets: BatchPreset[];
   activePresetId: string;
   colorPresets: ColorPreset[];
+  lutLibrary: Lut3DMetadata[];
   engine: "webgpu" | "wasm";
   running: boolean;
+  busy?: boolean;
   zipping: boolean;
   progressPct: number | null;
   etaLabel: string | null;
   onAddFiles: (files: FileList | File[]) => void;
   onRemoveItem: (id: string) => void;
   onRetryItem: (id: string) => void;
+  onRetryFailed: () => void;
+  onOpenInStudio: (id: string) => void;
   onPreviewItem: (id: string) => Promise<boolean>;
   onClearQueue: () => void;
   onRecipeChange: (recipe: BatchRecipe) => void;
   onSelectPreset: (presetId: string) => void;
   onSavePreset: (name: string) => void;
   onDeletePreset: (presetId: string) => void;
+  onExportRecipeBundle: () => Promise<void>;
+  onImportRecipeBundle: (file: File) => Promise<void>;
+  onImportLutFile: (file: File, options?: { targetId?: string }) => Promise<void>;
   onDownloadItem: (id: string) => void;
   onRunBatch: () => void;
   onCancelBatch: () => void;
@@ -85,6 +118,7 @@ function summarizeAdjustments(adj: AdjustmentValues): string {
   if (!isDefaultLevels(adj.levels)) parts.push("Levels");
   if (!isDefaultCurves(adj.curves)) parts.push("Curves");
   if (!isDefaultHsl(adj.hsl)) parts.push("HSL");
+  if (!isDefaultLut(adj.lut) && adj.lut) parts.push(`LUT: ${adj.lut.name} (${adj.lut.intensity}%)`);
   return parts.join(" · ");
 }
 
@@ -101,16 +135,9 @@ function bgModeLabel(bgMode: BatchBgMode): string {
   return "Transparent";
 }
 
-const ENHANCE_MODE_LABELS: Record<BatchEnhanceMode, string> = {
-  denoise: "AI Denoise (1x)",
-  face_restore: "AI Face Restore (1x)",
-  span2x: "2× AI Upscale (SPAN)",
-  span4x: "4× AI Upscale (ClearReality)",
-  sharpen: "Sharpen (CPU, No Grain)",
-  sharpen_grain: "Sharpen + Grain (CPU)"
-};
 
 const ENHANCE_ADD_ORDER: BatchEnhanceMode[] = [
+  "colorize",
   "denoise",
   "face_restore",
   "span2x",
@@ -125,20 +152,27 @@ export function BatchWorkspace({
   presets,
   activePresetId,
   colorPresets,
+  lutLibrary,
   engine,
   running,
+  busy = false,
   zipping,
   progressPct,
   etaLabel,
   onAddFiles,
   onRemoveItem,
   onRetryItem,
+  onRetryFailed,
+  onOpenInStudio,
   onPreviewItem,
   onClearQueue,
   onRecipeChange,
   onSelectPreset,
   onSavePreset,
   onDeletePreset,
+  onExportRecipeBundle,
+  onImportRecipeBundle,
+  onImportLutFile,
   onDownloadItem,
   onRunBatch,
   onCancelBatch,
@@ -155,6 +189,11 @@ export function BatchWorkspace({
   );
   const [logoUploadError, setLogoUploadError] = useState<string | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const recipeBundleInputRef = useRef<HTMLInputElement | null>(null);
+  const batchLutInputRef = useRef<HTMLInputElement | null>(null);
+  const batchLutReattachInputRef = useRef<HTMLInputElement | null>(null);
+  const [recipeBundleError, setRecipeBundleError] = useState<string | null>(null);
+  const [batchLutError, setBatchLutError] = useState<string | null>(null);
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [widthDraft, setWidthDraft] = useState(String(recipe.transform.width));
   const [heightDraft, setHeightDraft] = useState(String(recipe.transform.height));
@@ -212,6 +251,8 @@ export function BatchWorkspace({
   const [previewItemId, setPreviewItemId] = useState<string | null>(null);
   const [previewBeforeUrl, setPreviewBeforeUrl] = useState<string | null>(null);
   const [previewSplit, setPreviewSplit] = useState(50);
+  const [exportingComparison, setExportingComparison] = useState(false);
+  const [comparisonError, setComparisonError] = useState<string | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const draggingSplitRef = useRef(false);
 
@@ -237,7 +278,8 @@ export function BatchWorkspace({
   }
 
   useEffect(() => {
-    if (!previewItem) {
+    setComparisonError(null);
+    if (!previewItem || !isSupportedImageFile(previewItem.file)) {
       setPreviewBeforeUrl(null);
       return;
     }
@@ -248,6 +290,60 @@ export function BatchWorkspace({
       URL.revokeObjectURL(url);
     };
   }, [previewItem]);
+
+  async function handleDownloadComparison(item: BatchQueueItem) {
+    if (!item.outputBlob || exportingComparison) return;
+    setExportingComparison(true);
+    setComparisonError(null);
+    let beforeCanvas: HTMLCanvasElement | null = null;
+    let afterCanvas: HTMLCanvasElement | null = null;
+    let composedCanvas: HTMLCanvasElement | null = null;
+    try {
+      [beforeCanvas, afterCanvas] = await Promise.all([
+        decodeBlobToCanvas(item.file),
+        decodeBlobToCanvas(item.outputBlob)
+      ]);
+      const exportSettings = recipe.export;
+      const bgColor =
+        exportSettings.format === "image/jpeg" && exportSettings.bgMode === "transparent"
+          ? "#ffffff"
+          : exportSettings.bgMode === "transparent"
+          ? "transparent"
+          : exportSettings.bgMode === "white"
+          ? "#ffffff"
+          : exportSettings.bgMode === "black"
+          ? "#000000"
+          : exportSettings.customBg;
+      composedCanvas = composeComparisonCanvas(beforeCanvas, afterCanvas, {
+        layout: "split",
+        splitPct: clampSplitPercent(previewSplit),
+        showLabels: true,
+        beforeLabel: "BEFORE",
+        afterLabel: "AFTER",
+        bgColor
+      });
+      const quality =
+        exportSettings.format === "image/png"
+          ? undefined
+          : Math.max(10, Math.min(100, Math.round(exportSettings.quality))) / 100;
+      const blob = await encodeCanvas(composedCanvas, exportSettings.format, quality);
+      const ext = extensionForFormat(exportSettings.format);
+      const baseName = (item.outputName || item.name).replace(/\.[^.]+$/, "") || "batch-item";
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${baseName}-comparison.${ext}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      setComparisonError("Could not export comparison image.");
+    } finally {
+      releaseCanvas(composedCanvas);
+      releaseCanvas(beforeCanvas);
+      releaseCanvas(afterCanvas);
+      setExportingComparison(false);
+    }
+  }
 
   useEffect(() => {
     if (!previewItem) return;
@@ -294,6 +390,7 @@ export function BatchWorkspace({
   ).length;
   const runCount = pendingCount > 0 ? pendingCount : items.length;
   const allReadyForZip = items.length > 0 && completedCount === items.length && outdatedCount === 0 && !running;
+  const actionsDisabled = running || busy;
 
   const builtInPresets = presets.filter(p => p.builtIn);
   const userPresets = presets.filter(p => !p.builtIn);
@@ -316,6 +413,13 @@ export function BatchWorkspace({
         adjustments: { ...recipe.color.adjustments, ...patch }
       }
     });
+  }
+
+  function resetBatchAdj(key: NumericAdjustmentKey) {
+    if (running) return;
+    const defaultVal = getDefaultAdjustmentValue(key);
+    if (recipe.color.adjustments[key] === defaultVal) return;
+    updateAdj({ [key]: defaultVal });
   }
 
   function updateTransform(patch: Partial<BatchRecipe["transform"]>) {
@@ -437,37 +541,49 @@ export function BatchWorkspace({
           <span>
             BATCH QUEUE · {items.length} {items.length === 1 ? "ITEM" : "ITEMS"}
           </span>
-          {confirmingClear ? (
-            <div className="batch-confirm-group">
+          <div className="batch-head-actions">
+            {failedCount > 0 && (
               <button
                 type="button"
-                className="batch-confirm-btn"
-                onClick={() => {
-                  setConfirmingClear(false);
-                  onClearQueue();
-                }}
-                disabled={running}
+                className="subtle batch-retry-failed-btn"
+                onClick={onRetryFailed}
+                disabled={actionsDisabled}
               >
-                Confirm clear
+                Retry failed ({failedCount})
               </button>
+            )}
+            {confirmingClear ? (
+              <div className="batch-confirm-group">
+                <button
+                  type="button"
+                  className="batch-confirm-btn"
+                  onClick={() => {
+                    setConfirmingClear(false);
+                    onClearQueue();
+                  }}
+                  disabled={running}
+                >
+                  Confirm clear
+                </button>
+                <button
+                  type="button"
+                  className="batch-text-btn"
+                  onClick={() => setConfirmingClear(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
               <button
                 type="button"
                 className="batch-text-btn"
-                onClick={() => setConfirmingClear(false)}
+                onClick={() => setConfirmingClear(true)}
+                disabled={running || items.length === 0}
               >
-                Cancel
+                Clear queue
               </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="batch-text-btn"
-              onClick={() => setConfirmingClear(true)}
-              disabled={running || items.length === 0}
-            >
-              Clear queue
-            </button>
-          )}
+            )}
+          </div>
         </div>
 
         {outdatedCount > 0 && (
@@ -633,10 +749,23 @@ export function BatchWorkspace({
                         type="button"
                         className="subtle batch-retry-btn"
                         onClick={() => onRetryItem(item.id)}
-                        disabled={running}
+                        disabled={actionsDisabled}
                         title={`Retry ${item.name}`}
                       >
                         Retry
+                      </button>
+                    )}
+
+                    {!isProcessing && (
+                      <button
+                        type="button"
+                        className="subtle batch-studio-btn"
+                        onClick={() => onOpenInStudio(item.id)}
+                        disabled={actionsDisabled}
+                        aria-label={`Open ${item.name} in Studio`}
+                        title={`Open ${item.name} in Studio`}
+                      >
+                        Open in Studio
                       </button>
                     )}
 
@@ -738,9 +867,35 @@ export function BatchWorkspace({
               </div>
 
               <div className="batch-preview-foot">
+                {comparisonError && (
+                  <span className="batch-preview-error" role="alert">
+                    {comparisonError}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="subtle batch-preview-action"
+                  disabled={!previewItem.outputBlob || exportingComparison}
+                  onClick={() => void handleDownloadComparison(previewItem)}
+                >
+                  {exportingComparison ? "Exporting…" : "Download comparison"}
+                </button>
+                <button
+                  type="button"
+                  className="subtle batch-preview-action"
+                  onClick={() => {
+                    const targetId = previewItem.id;
+                    setPreviewItemId(null);
+                    onOpenInStudio(targetId);
+                  }}
+                  disabled={actionsDisabled}
+                >
+                  Open in Studio
+                </button>
                 <button
                   type="button"
                   className="primary batch-preview-action"
+                  disabled={exportingComparison}
                   onClick={() => onDownloadItem(previewItem.id)}
                 >
                   Download file
@@ -760,7 +915,7 @@ export function BatchWorkspace({
         <div className="batch-stage-foot">
           <span className="batch-stage-engine">
             <span className={`batch-dot ${running ? "done" : ""}`} aria-hidden="true" />
-            Processing locally · {engine === "webgpu" ? "WebGPU" : "WebAssembly"}
+            Processing locally · {engine === "webgpu" ? "GPU" : "CPU"}
           </span>
           {running && progressPct !== null && (
             <div
@@ -849,6 +1004,54 @@ export function BatchWorkspace({
             )}
           </div>
 
+          <div className="batch-preset-transfer-row">
+            <input
+              ref={recipeBundleInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="sr-only"
+              aria-label="Import batch recipe JSON bundle"
+              onChange={e => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (!file) return;
+                setRecipeBundleError(null);
+                void onImportRecipeBundle(file).catch(err => {
+                  setRecipeBundleError(
+                    err instanceof Error ? err.message : "Failed to import batch recipe bundle."
+                  );
+                });
+              }}
+            />
+            <button
+              type="button"
+              className="subtle small-btn"
+              disabled={running}
+              onClick={() => recipeBundleInputRef.current?.click()}
+              title="Import a batch recipe and any embedded 3D LUTs from a JSON bundle"
+            >
+              Import Recipe
+            </button>
+            <button
+              type="button"
+              className="subtle small-btn"
+              disabled={running}
+              onClick={() => {
+                setRecipeBundleError(null);
+                void onExportRecipeBundle();
+              }}
+              title="Export the current batch recipe and referenced 3D LUT as a portable JSON bundle"
+            >
+              Export Recipe
+            </button>
+          </div>
+
+          {recipeBundleError && (
+            <div className="lut-error-banner" role="alert">
+              {recipeBundleError}
+            </div>
+          )}
+
           {savingPreset && (
             <form
               className="batch-preset-save-row"
@@ -930,9 +1133,197 @@ export function BatchWorkspace({
                     onChange={e => updateRecipe("cutout", { feather: Number(e.target.value) })}
                   />
                 </label>
+                <label className="slider-field">
+                  <span>
+                    Shift edge{" "}
+                    <b>
+                      {(recipe.cutout.shiftEdge ?? 0) > 0
+                        ? `+${recipe.cutout.shiftEdge ?? 0}px`
+                        : `${recipe.cutout.shiftEdge ?? 0}px`}
+                    </b>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Cutout shift edge"
+                    min={-10}
+                    max={10}
+                    step={1}
+                    value={recipe.cutout.shiftEdge ?? 0}
+                    disabled={running}
+                    onChange={e => updateRecipe("cutout", { shiftEdge: Number(e.target.value) })}
+                  />
+                </label>
+                <label className="slider-field">
+                  <span>
+                    Decontaminate colors <b>{recipe.cutout.decontaminate ?? 0}%</b>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Cutout decontaminate colors"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={recipe.cutout.decontaminate ?? 0}
+                    disabled={running}
+                    onChange={e => updateRecipe("cutout", { decontaminate: Number(e.target.value) })}
+                  />
+                </label>
+
+                {(() => {
+                  const outline = recipe.cutout.outline ?? { enabled: false, width: 10, color: "#ffffff", opacity: 100 };
+                  const trim = recipe.cutout.trimToSubject ?? { enabled: false, padding: 24 };
+                  return (
+                    <>
+                      <div className="batch-sub-divider" />
+                      <div className="batch-card-head">
+                        <span className="batch-sub-label">Sticker Outline</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={outline.enabled}
+                          aria-label="Toggle Batch Sticker Outline"
+                          className={`batch-switch ${outline.enabled ? "on" : ""}`}
+                          onClick={() =>
+                            updateRecipe("cutout", {
+                              outline: { ...outline, enabled: !outline.enabled }
+                            })
+                          }
+                          disabled={running}
+                        >
+                          <span className="batch-switch-knob" />
+                        </button>
+                      </div>
+                      {outline.enabled && (
+                        <div className="cutout-mode-panel">
+                          <label className="slider-field">
+                            <span>
+                              Width <b>{outline.width} px</b>
+                            </span>
+                            <input
+                              type="range"
+                              aria-label="Batch sticker outline width"
+                              min={1}
+                              max={64}
+                              value={outline.width}
+                              disabled={running}
+                              onChange={e =>
+                                updateRecipe("cutout", {
+                                  outline: { ...outline, width: Number(e.target.value) }
+                                })
+                              }
+                            />
+                          </label>
+                          <div className="cutout-solid-presets">
+                            <button
+                              type="button"
+                              className={`tool-btn ${outline.color.toLowerCase() === "#ffffff" ? "active" : ""}`}
+                              onClick={() =>
+                                updateRecipe("cutout", {
+                                  outline: { ...outline, color: "#ffffff" }
+                                })
+                              }
+                              disabled={running}
+                            >
+                              White
+                            </button>
+                            <button
+                              type="button"
+                              className={`tool-btn ${outline.color.toLowerCase() === "#000000" ? "active" : ""}`}
+                              onClick={() =>
+                                updateRecipe("cutout", {
+                                  outline: { ...outline, color: "#000000" }
+                                })
+                              }
+                              disabled={running}
+                            >
+                              Black
+                            </button>
+                            <label className="cutout-swatch-field" title="Custom outline color">
+                              <span>Color</span>
+                              <span className="cutout-swatch-val">
+                                <code>{outline.color.toUpperCase()}</code>
+                                <input
+                                  type="color"
+                                  aria-label="Batch sticker outline color"
+                                  value={outline.color}
+                                  disabled={running}
+                                  onChange={e =>
+                                    updateRecipe("cutout", {
+                                      outline: { ...outline, color: e.target.value }
+                                    })
+                                  }
+                                />
+                              </span>
+                            </label>
+                          </div>
+                          <label className="slider-field">
+                            <span>
+                              Opacity <b>{outline.opacity}%</b>
+                            </span>
+                            <input
+                              type="range"
+                              aria-label="Batch sticker outline opacity"
+                              min={0}
+                              max={100}
+                              value={outline.opacity}
+                              disabled={running}
+                              onChange={e =>
+                                updateRecipe("cutout", {
+                                  outline: { ...outline, opacity: Number(e.target.value) }
+                                })
+                              }
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      <div className="batch-sub-divider" />
+                      <div className="batch-card-head">
+                        <span className="batch-sub-label">Trim to Subject</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={trim.enabled}
+                          aria-label="Toggle Batch Trim to Subject"
+                          className={`batch-switch ${trim.enabled ? "on" : ""}`}
+                          onClick={() =>
+                            updateRecipe("cutout", {
+                              trimToSubject: { ...trim, enabled: !trim.enabled }
+                            })
+                          }
+                          disabled={running}
+                        >
+                          <span className="batch-switch-knob" />
+                        </button>
+                      </div>
+                      {trim.enabled && (
+                        <div className="cutout-mode-panel">
+                          <label className="slider-field">
+                            <span>
+                              Padding <b>{trim.padding} px</b>
+                            </span>
+                            <input
+                              type="range"
+                              aria-label="Batch trim padding"
+                              min={0}
+                              max={128}
+                              value={trim.padding}
+                              disabled={running}
+                              onChange={e =>
+                                updateRecipe("cutout", {
+                                  trimToSubject: { ...trim, padding: Number(e.target.value) }
+                                })
+                              }
+                            />
+                          </label>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             ) : (
-              <p className="batch-card-summary">Local ORMBG subject extraction</p>
+              <p className="batch-card-summary">{BATCH_CUTOUT_SUMMARY}</p>
             )}
           </div>
 
@@ -989,7 +1380,7 @@ export function BatchWorkspace({
                           onClick={() => setExpandedStepId(isExpanded ? null : step.id)}
                         >
                           <span className="batch-step-label">
-                            {index + 1}. {ENHANCE_MODE_LABELS[step.mode]}
+                            {index + 1}. {getEnhanceModeLabel(step.mode)}
                           </span>
                         </button>
                         <div className="batch-step-actions">
@@ -1042,15 +1433,32 @@ export function BatchWorkspace({
                               updateEnhancementStep(step.id, { mode: e.target.value as BatchEnhanceMode })
                             }
                           >
-                            <option value="denoise">AI Denoise (1x)</option>
-                            <option value="face_restore">AI Face Restore (1x)</option>
-                            <option value="span2x">2× AI Upscale (SPAN)</option>
-                            <option value="span4x">4× AI Upscale (ClearReality)</option>
-                            <option value="sharpen">Sharpen (CPU, No Grain)</option>
-                            <option value="sharpen_grain">Sharpen + Grain (CPU)</option>
+                            {ENHANCE_MODE_ORDER.map(mode => (
+                              <option key={mode} value={mode}>
+                                {getEnhanceModeLabel(mode)}
+                              </option>
+                            ))}
                           </select>
-                          {(step.mode === "denoise" || step.mode === "face_restore") && (
+                          {(step.mode === "colorize" || step.mode === "denoise" || step.mode === "face_restore") && (
                             <div className="insp-sub">
+                              {step.mode === "colorize" && (
+                                <label className="slider-field">
+                                  <span>
+                                    Saturation <b>{step.saturationAmount}%</b>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    aria-label={`Step ${index + 1} saturation`}
+                                    min={0}
+                                    max={150}
+                                    value={step.saturationAmount}
+                                    disabled={running}
+                                    onChange={e =>
+                                      updateEnhancementStep(step.id, { saturationAmount: Number(e.target.value) })
+                                    }
+                                  />
+                                </label>
+                              )}
                               {step.mode === "face_restore" && (
                                 <label className="slider-field">
                                   <span>
@@ -1181,6 +1589,147 @@ export function BatchWorkspace({
                 }
               />
             </div>
+            {(() => {
+              const activeBatchLut = recipe.color.adjustments.lut;
+              const matchedBatchLut = activeBatchLut
+                ? lutLibrary.find(item => item.id === activeBatchLut.id) ?? null
+                : null;
+              const missingBatchLut = Boolean(activeBatchLut?.id && !matchedBatchLut);
+              return (
+                <div className="batch-lut-box">
+                  <input
+                    ref={batchLutInputRef}
+                    type="file"
+                    accept=".cube"
+                    className="sr-only"
+                    aria-label="Import .cube 3D LUT for batch color"
+                    onChange={e => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!file) return;
+                      setBatchLutError(null);
+                      void onImportLutFile(file).catch(err => {
+                        setBatchLutError(
+                          err instanceof Error ? err.message : "Failed to import .cube LUT."
+                        );
+                      });
+                    }}
+                  />
+                  <input
+                    ref={batchLutReattachInputRef}
+                    type="file"
+                    accept=".cube"
+                    className="sr-only"
+                    aria-label="Re-attach missing .cube LUT for batch color"
+                    onChange={e => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!file || !activeBatchLut?.id) return;
+                      setBatchLutError(null);
+                      void onImportLutFile(file, { targetId: activeBatchLut.id }).catch(err => {
+                        setBatchLutError(
+                          err instanceof Error ? err.message : "Failed to re-attach .cube LUT."
+                        );
+                      });
+                    }}
+                  />
+                  <div className="lut-select-row">
+                    <select
+                      aria-label="Batch 3D LUT"
+                      className="full-select"
+                      value={matchedBatchLut ? matchedBatchLut.id : ""}
+                      disabled={running}
+                      onChange={e => {
+                        const nextId = e.target.value;
+                        setBatchLutError(null);
+                        if (!nextId) {
+                          const nextAdj = { ...recipe.color.adjustments };
+                          delete nextAdj.lut;
+                          updateRecipe("color", { adjustments: nextAdj });
+                          return;
+                        }
+                        const chosen = lutLibrary.find(item => item.id === nextId);
+                        if (chosen) {
+                          updateRecipe("color", {
+                            enabled: true,
+                            adjustments: {
+                              ...recipe.color.adjustments,
+                              lut: {
+                                id: chosen.id,
+                                name: chosen.name,
+                                contentHash: chosen.contentHash,
+                                intensity: activeBatchLut ? activeBatchLut.intensity : 100
+                              }
+                            }
+                          });
+                        }
+                      }}
+                    >
+                      <option value="">3D LUT: None</option>
+                      {lutLibrary.map(item => (
+                        <option key={item.id} value={item.id}>
+                          3D LUT: {item.name} ({item.size}³)
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="subtle small-btn"
+                      disabled={running}
+                      onClick={() => batchLutInputRef.current?.click()}
+                      title="Import a .cube 3D LUT into your library and apply to this batch recipe"
+                    >
+                      .cube
+                    </button>
+                  </div>
+                  {missingBatchLut && activeBatchLut && (
+                    <div className="lut-warning-badge" role="status">
+                      <span>Missing LUT: {activeBatchLut.name}</span>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        disabled={running}
+                        onClick={() => batchLutReattachInputRef.current?.click()}
+                      >
+                        Re-attach .cube
+                      </button>
+                    </div>
+                  )}
+                  {batchLutError && (
+                    <div className="lut-error-banner" role="alert">
+                      {batchLutError}
+                    </div>
+                  )}
+                  {activeBatchLut && (
+                    <label className="slider-field">
+                      <span>
+                        LUT Intensity <b>{activeBatchLut.intensity}%</b>
+                      </span>
+                      <input
+                        type="range"
+                        aria-label="Batch LUT Intensity"
+                        min={0}
+                        max={100}
+                        value={activeBatchLut.intensity}
+                        disabled={running}
+                        onChange={e =>
+                          updateRecipe("color", {
+                            enabled: true,
+                            adjustments: {
+                              ...recipe.color.adjustments,
+                              lut: {
+                                ...activeBatchLut,
+                                intensity: Number(e.target.value)
+                              }
+                            }
+                          })
+                        }
+                      />
+                    </label>
+                  )}
+                </div>
+              );
+            })()}
             <button
               type="button"
               className="link-btn"
@@ -1213,6 +1762,7 @@ export function BatchWorkspace({
                 <ColorToneControls
                   adjustments={recipe.color.adjustments}
                   onChange={updateAdj}
+                  onResetSlider={resetBatchAdj}
                   layout="grid"
                   disabled={running}
                   showChangedHighlight={false}
@@ -1715,6 +2265,10 @@ export function BatchWorkspace({
                 <span>Suffix</span>
                 <b className="accent">{recipe.export.suffix || "(none)"}</b>
               </div>
+              <div className="batch-kv">
+                <span>Metadata</span>
+                <b>{formatMetadataPolicyShortLabel(recipe.export.metadataPolicy)}</b>
+              </div>
               {targetSizeSupported && recipe.export.targetKb && (
                 <div className="batch-kv">
                   <span>Target size</span>
@@ -1835,6 +2389,27 @@ export function BatchWorkspace({
                     />
                   </div>
                 )}
+
+                <label className="field">
+                  Metadata policy
+                  <select
+                    aria-label="Batch metadata policy"
+                    value={recipe.export.metadataPolicy}
+                    disabled={running}
+                    onChange={e =>
+                      updateRecipe("export", {
+                        metadataPolicy: e.target.value as MetadataPolicy
+                      })
+                    }
+                  >
+                    <option value="strip_gps">Strip GPS / Preserve Safe</option>
+                    <option value="preserve_all">Preserve All Metadata</option>
+                    <option value="strip_all">Strip All Metadata</option>
+                  </select>
+                  <span className="field-hint">
+                    {formatMetadataPolicyDescription(recipe.export.metadataPolicy)}
+                  </span>
+                </label>
 
                 <label className="field">
                   Filename suffix

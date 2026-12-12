@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { MAX_SOURCE_PIXELS } from "../types/document";
 import {
+  computeFitDimensions,
+  getUnsupportedFormatGuidance,
   isSupportedImageFile,
   resolveImageFormatLabel,
   resolveImageMimeType,
@@ -37,6 +40,40 @@ describe("image file detection and MIME fallback", () => {
 
     expect(resolveImageMimeType(makeFile("custom.bin", "image/avif; charset=binary"))).toBe("image/avif");
     expect(resolveImageFormatLabel(makeFile("custom.bin", "image/avif"))).toBe("AVIF");
+  });
+
+  it("rejects image/svg+xml and other non-raster MIME types even with raster filenames", () => {
+    const svgMarkup =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#000"/></svg>';
+    const svgFile = new File([svgMarkup], "sample.svg", { type: "image/svg+xml" });
+    const spoofedPngSvg = new File([svgMarkup], "sample.png", { type: "image/svg+xml" });
+    const parameterizedSvg = new File([svgMarkup], "sample.png", {
+      type: "IMAGE/SVG+XML; charset=utf-8"
+    });
+    const emptyTypeSvg = new File([svgMarkup], "sample.svg", { type: "" });
+    const tiffFile = makeFile("scan.tiff", "image/tiff");
+    const icoFile = makeFile("favicon.ico", "image/x-icon");
+
+    expect(isSupportedImageFile(svgFile)).toBe(false);
+    expect(isSupportedImageFile(spoofedPngSvg)).toBe(false);
+    expect(isSupportedImageFile(parameterizedSvg)).toBe(false);
+    expect(isSupportedImageFile(emptyTypeSvg)).toBe(false);
+    expect(isSupportedImageFile(tiffFile)).toBe(false);
+    expect(isSupportedImageFile(icoFile)).toBe(false);
+
+    expect(resolveImageMimeType(svgFile)).not.toBe("image/svg+xml");
+    expect(resolveImageMimeType(spoofedPngSvg)).not.toBe("image/svg+xml");
+    expect(resolveImageMimeType(parameterizedSvg)).not.toBe("image/svg+xml");
+    expect(resolveImageMimeType(emptyTypeSvg)).not.toBe("image/svg+xml");
+  });
+
+  it("accepts all allowlisted raster MIME types including with MIME parameters", () => {
+    expect(isSupportedImageFile(makeFile("a.png", "image/png; charset=binary"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("b.jpg", "image/jpeg"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("c.webp", "image/webp"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("d.bmp", "image/bmp"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("e.gif", "image/gif"))).toBe(true);
+    expect(isSupportedImageFile(makeFile("f.avif", "image/avif; charset=binary"))).toBe(true);
   });
 });
 
@@ -103,5 +140,89 @@ describe("routeDroppedFiles", () => {
       { busy: false, batchRunning: false }
     );
     expect(result.action).toBe("unsupported");
+  });
+
+  it("rejects image/svg+xml files in multi-file drops even with .png filenames", () => {
+    const svgMarkup =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#000"/></svg>';
+    const svg1 = new File([svgMarkup], "sample.svg", { type: "image/svg+xml" });
+    const svg2 = new File([svgMarkup], "sample-2.svg", { type: "image/svg+xml" });
+    const spoofedPng = new File([svgMarkup], "spoofed.png", { type: "image/svg+xml" });
+
+    expect(routeDroppedFiles([svg1, svg2], { busy: false, batchRunning: false }).action).toBe(
+      "unsupported"
+    );
+    expect(routeDroppedFiles([svg1, spoofedPng], { busy: false, batchRunning: false }).action).toBe(
+      "unsupported"
+    );
+
+    const validPng = makeFile("valid.png", "image/png");
+    expect(
+      routeDroppedFiles([svg1, validPng, spoofedPng], { busy: false, batchRunning: false })
+    ).toEqual({
+      action: "open-batch",
+      files: [validPng],
+      skippedCount: 2
+    });
+  });
+});
+
+describe("getUnsupportedFormatGuidance", () => {
+  it("returns format-specific conversion guidance for HEIC, HEIF, TIFF, PSD, and RAW files", () => {
+    const cases: Array<[File, RegExp]> = [
+      [makeFile("IMG_1234.HEIC", ""), /HEIC.*PNG, JPG, or WebP/i],
+      [makeFile("photo.bin", "image/heic"), /HEIC.*PNG, JPG, or WebP/i],
+      [makeFile("burst.heif", "image/heif"), /HEIF.*PNG, JPG, or WebP/i],
+      [makeFile("scan.tiff", "image/tiff"), /TIFF.*PNG, JPG, or WebP/i],
+      [makeFile("scan.tif", ""), /TIFF.*PNG, JPG, or WebP/i],
+      [makeFile("mockup.psd", "image/vnd.adobe.photoshop"), /PSD.*PNG, JPG, or WebP/i],
+      [makeFile("poster.psd", ""), /PSD.*PNG, JPG, or WebP/i],
+      [makeFile("shot.CR2", ""), /CR2.*PNG, JPG, or WebP/i],
+      [makeFile("shot.NEF", ""), /NEF.*PNG, JPG, or WebP/i],
+      [makeFile("shot.ARW", ""), /ARW.*PNG, JPG, or WebP/i],
+      [makeFile("shot.dng", "image/x-adobe-dng"), /DNG.*PNG, JPG, or WebP/i],
+      [makeFile("camera.bin", "image/x-nikon-nef"), /Camera RAW.*PNG, JPG, or WebP/i]
+    ];
+
+    for (const [file, pattern] of cases) {
+      expect(getUnsupportedFormatGuidance(file)).toMatch(pattern);
+    }
+  });
+
+  it("returns null for supported web formats and unrelated files", () => {
+    expect(getUnsupportedFormatGuidance(makeFile("photo.png", "image/png"))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("photo.jpg", "image/jpeg"))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("photo.webp", "image/webp"))).toBeNull();
+    expect(getUnsupportedFormatGuidance(makeFile("notes.txt", "text/plain"))).toBeNull();
+  });
+});
+
+describe("computeFitDimensions", () => {
+  it("returns dimensions unchanged when already within the pixel limit", () => {
+    expect(computeFitDimensions(4000, 3000, MAX_SOURCE_PIXELS)).toEqual({
+      width: 4000,
+      height: 3000
+    });
+    expect(computeFitDimensions(8000, 8000, MAX_SOURCE_PIXELS)).toEqual({
+      width: 8000,
+      height: 8000
+    });
+  });
+
+  it("scales oversized dimensions proportionally while staying within MAX_SOURCE_PIXELS", () => {
+    const landscape = computeFitDimensions(12000, 8000, MAX_SOURCE_PIXELS);
+    expect(landscape.width * landscape.height).toBeLessThanOrEqual(MAX_SOURCE_PIXELS);
+    expect(landscape.width / landscape.height).toBeCloseTo(12000 / 8000, 2);
+
+    const portrait = computeFitDimensions(9000, 12000, MAX_SOURCE_PIXELS);
+    expect(portrait.width * portrait.height).toBeLessThanOrEqual(MAX_SOURCE_PIXELS);
+    expect(portrait.width / portrait.height).toBeCloseTo(9000 / 12000, 2);
+  });
+
+  it("clamps extreme aspect ratios without exceeding maxPixels", () => {
+    const strip = computeFitDimensions(100_000_000, 1, MAX_SOURCE_PIXELS);
+    expect(strip.width * strip.height).toBeLessThanOrEqual(MAX_SOURCE_PIXELS);
+    expect(strip.width).toBeGreaterThanOrEqual(1);
+    expect(strip.height).toBeGreaterThanOrEqual(1);
   });
 });

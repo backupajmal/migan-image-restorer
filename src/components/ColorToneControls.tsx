@@ -1,4 +1,4 @@
-import { Fragment } from "react";
+import { Fragment, type MouseEvent } from "react";
 import type { AdjustmentValues } from "../utils/imageOps";
 import {
   COLOR_SLIDER_GROUPS,
@@ -10,6 +10,7 @@ import {
 export interface ColorToneControlsProps {
   adjustments: AdjustmentValues;
   onChange: (patch: Partial<AdjustmentValues>) => void;
+  onResetSlider?: (key: NumericAdjustmentKey) => void;
   layout: "column" | "grid";
   disabled?: boolean;
   showChangedHighlight?: boolean;
@@ -25,12 +26,15 @@ function formatSliderValue(spec: ColorSliderSpec, value: number, formatSigned: b
 export function ColorToneControls({
   adjustments,
   onChange,
+  onResetSlider,
   layout,
   disabled = false,
   showChangedHighlight = false,
   formatSigned = true,
   labelOverrides
 }: ColorToneControlsProps) {
+  const resetTitle = onResetSlider ? "Double-click to reset" : undefined;
+
   if (layout === "column") {
     return (
       <>
@@ -43,9 +47,10 @@ export function ColorToneControls({
                 const label = labelOverrides?.[spec.key] ?? spec.label;
                 const formatted = formatSliderValue(spec, value, formatSigned);
                 const isChanged = showChangedHighlight && value !== spec.defaultValue;
+                const handleReset = onResetSlider ? () => onResetSlider(spec.key) : undefined;
                 return (
                   <label key={spec.key} className="slider-field">
-                    <span>
+                    <span title={resetTitle} onDoubleClick={handleReset}>
                       {label} <b className={isChanged ? "changed" : undefined}>{formatted}</b>
                     </span>
                     <input
@@ -54,7 +59,9 @@ export function ColorToneControls({
                       max={spec.max}
                       value={value}
                       disabled={disabled}
+                      title={resetTitle}
                       onChange={e => onChange({ [spec.key]: Number(e.target.value) })}
+                      onDoubleClick={handleReset}
                     />
                   </label>
                 );
@@ -77,8 +84,15 @@ export function ColorToneControls({
               const label = labelOverrides?.[spec.key] ?? spec.label;
               const formatted = formatSliderValue(spec, value, formatSigned);
               const isChanged = showChangedHighlight && value !== spec.defaultValue;
+              const handleLabelReset = onResetSlider ? () => onResetSlider(spec.key) : undefined;
+              const handleInputReset = onResetSlider
+                ? (e: MouseEvent<HTMLInputElement>) => {
+                    e.stopPropagation();
+                    onResetSlider(spec.key);
+                  }
+                : undefined;
               return (
-                <label key={spec.key}>
+                <label key={spec.key} title={resetTitle} onDoubleClick={handleLabelReset}>
                   {label} <b className={isChanged ? "changed" : undefined}>{formatted}</b>
                   <input
                     type="range"
@@ -86,7 +100,9 @@ export function ColorToneControls({
                     max={spec.max}
                     value={value}
                     disabled={disabled}
+                    title={resetTitle}
                     onChange={e => onChange({ [spec.key]: Number(e.target.value) })}
+                    onDoubleClick={handleInputReset}
                   />
                 </label>
               );

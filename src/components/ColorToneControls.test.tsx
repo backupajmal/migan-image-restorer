@@ -131,4 +131,30 @@ describe("ColorToneControls", () => {
     expect(html).not.toContain(">+25<");
     expect(html).not.toContain("Temp ");
   });
+
+  it("renders Double-click to reset titles on both label and slider when onResetSlider is provided", () => {
+    const columnHtml = renderToStaticMarkup(
+      <ColorToneControls
+        adjustments={modifiedAdj}
+        onChange={() => {}}
+        onResetSlider={() => {}}
+        layout="column"
+        showChangedHighlight
+        formatSigned
+      />
+    );
+    expect(columnHtml.match(/title="Double-click to reset"/g)).toHaveLength(28);
+
+    const gridHtml = renderToStaticMarkup(
+      <ColorToneControls
+        adjustments={modifiedAdj}
+        onChange={() => {}}
+        onResetSlider={() => {}}
+        layout="grid"
+        showChangedHighlight={false}
+        formatSigned={false}
+      />
+    );
+    expect(gridHtml.match(/title="Double-click to reset"/g)).toHaveLength(28);
+  });
 });

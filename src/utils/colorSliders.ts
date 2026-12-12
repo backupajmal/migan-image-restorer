@@ -1,8 +1,6 @@
-import type { AdjustmentValues } from "./imageOps";
+import type { NumericAdjustmentKey } from "./imageOps";
 
-export type NumericAdjustmentKey = {
-  [K in keyof AdjustmentValues]-?: AdjustmentValues[K] extends number ? K : never;
-}[keyof AdjustmentValues];
+export type { NumericAdjustmentKey };
 
 export interface ColorSliderSpec {
   key: NumericAdjustmentKey;
