@@ -280,6 +280,18 @@ interface ColorizeRequest {
   inferenceTimeoutMs?: number;
 }
 
+interface DetectFacesRequest {
+  type: "detectFaces";
+  requestId: number;
+  ortPath: string;
+  engine: Engine;
+  width: number;
+  height: number;
+  imageRgba: ArrayBuffer;
+  sessionCreateTimeoutMs?: number;
+  inferenceTimeoutMs?: number;
+}
+
 interface SharpenRequest {
   type: "sharpen";
   requestId: number;
@@ -369,6 +381,7 @@ type WorkerRequest =
   | FaceDetectRequest
   | FaceRestoreRequest
   | ColorizeRequest
+  | DetectFacesRequest
   | SharpenRequest
   | HealRequest
   | CutoutRequest
@@ -1152,6 +1165,46 @@ async function handleFaceDetect(
     faces,
     width: w,
     height: h,
+    engine: effectiveEngine
+  });
+}
+
+async function handleDetectFaces(
+  msg: DetectFacesRequest,
+  onEngineResolved?: (engine: Engine) => void,
+  onModelKeyChange?: (key: ModelKey) => void
+) {
+  const { width: w, height: h, requestId } = msg;
+  const sessionCreateTimeoutMs = msg.sessionCreateTimeoutMs ?? SESSION_CREATE_TIMEOUT_MS;
+  const inferenceTimeoutMs = msg.inferenceTimeoutMs ?? INFERENCE_RUN_TIMEOUT_MS;
+  const pixels = w * h;
+  if (pixels > MAX_OUTPUT_PIXELS) {
+    throw new Error(
+      `Image (${w.toLocaleString()} × ${h.toLocaleString()} = ${(pixels / 1e6).toFixed(1)} MP) exceeds the ${(MAX_OUTPUT_PIXELS / 1e6).toFixed(0)} MP browser memory guard.`
+    );
+  }
+
+  throwIfCancelled(requestId);
+  const srcRgba = new Uint8ClampedArray(msg.imageRgba);
+
+  const { faces, effectiveEngine } = await runYuNetFaceDetection(
+    requestId,
+    msg.ortPath,
+    msg.engine,
+    srcRgba,
+    w,
+    h,
+    sessionCreateTimeoutMs,
+    inferenceTimeoutMs,
+    onEngineResolved,
+    onModelKeyChange
+  );
+
+  throwIfCancelled(requestId);
+  self.postMessage({
+    type: "facesDetected",
+    requestId,
+    faces,
     engine: effectiveEngine
   });
 }
@@ -2105,6 +2158,10 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
     operation = "enhance";
     modelKey = Array.isArray(msg.faces) ? "faceRestore" : "faceDetect";
     activeEngine = msg.engine;
+  } else if (msg.type === "detectFaces") {
+    operation = "enhance";
+    modelKey = "faceDetect";
+    activeEngine = msg.engine;
   } else if (msg.type === "sharpen") {
     operation = "enhance";
     activeEngine = "wasm";
@@ -2146,6 +2203,8 @@ async function handleWorkerMessage(event: MessageEvent<WorkerRequest>) {
       await handleFaceRestore(msg, onEngineResolved, onModelKeyChange);
     } else if (msg.type === "colorize") {
       await handleColorize(msg, onEngineResolved);
+    } else if (msg.type === "detectFaces") {
+      await handleDetectFaces(msg, onEngineResolved, onModelKeyChange);
     } else if (msg.type === "sharpen") {
       await handleSharpen(msg);
     } else if (msg.type === "heal") {
