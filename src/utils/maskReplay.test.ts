@@ -214,4 +214,109 @@ describe("replayMaskCommands and drawCommand bounds tracking", () => {
     expect(bounded).toEqual({ x: 40, y: 50, w: 20, h: 10 });
     expect(canvas.getImageDataCalls).toEqual([{ x: 30, y: 40, w: 50, h: 40 }]);
   });
+
+  it("replays a 2-point straight stroke segment and returns clamped segment dirtyRect", () => {
+    const width = 200;
+    const height = 160;
+    const strokeOps: Array<{ type: string; args: unknown[] }> = [];
+    let currentStrokeStyle = "black";
+    let currentLineWidth = 1;
+    let currentLineCap = "butt";
+
+    const ctx = {
+      fillStyle: "white",
+      get strokeStyle() {
+        return currentStrokeStyle;
+      },
+      set strokeStyle(val: string) {
+        currentStrokeStyle = val;
+      },
+      get lineWidth() {
+        return currentLineWidth;
+      },
+      set lineWidth(val: number) {
+        currentLineWidth = val;
+      },
+      get lineCap() {
+        return currentLineCap;
+      },
+      set lineCap(val: string) {
+        currentLineCap = val;
+      },
+      lineJoin: "miter",
+      fillRect() {},
+      beginPath() {
+        strokeOps.push({ type: "beginPath", args: [] });
+      },
+      moveTo(x: number, y: number) {
+        strokeOps.push({ type: "moveTo", args: [x, y] });
+      },
+      lineTo(x: number, y: number) {
+        strokeOps.push({ type: "lineTo", args: [x, y] });
+      },
+      stroke() {
+        strokeOps.push({ type: "stroke", args: [currentStrokeStyle, currentLineWidth, currentLineCap] });
+      },
+      arc(x: number, y: number, r: number) {
+        strokeOps.push({ type: "arc", args: [x, y, r] });
+      },
+      fill() {
+        strokeOps.push({ type: "fill", args: [] });
+      },
+      createRadialGradient(x0: number, y0: number, r0: number, x1: number, y1: number, r1: number) {
+        return {
+          x0,
+          y0,
+          r0,
+          x1,
+          y1,
+          r1,
+          addColorStop() {}
+        };
+      },
+      getImageData(_x: number, _y: number, w: number, h: number) {
+        return { data: new Uint8ClampedArray(w * h * 4).fill(255), width: w, height: h };
+      }
+    } as unknown as CanvasRenderingContext2D;
+
+    const hardStroke: MaskCommand = {
+      kind: "stroke",
+      eraser: false,
+      brush: 20,
+      hardness: 100,
+      opacity: 100,
+      points: [
+        { x: 20, y: 30 },
+        { x: 100, y: 30 }
+      ]
+    };
+
+    const hardRes = drawCommand(ctx, hardStroke, width, height);
+    // pad = ceil(20 / 2) + 2 = 12 => x: 8..112 (w=104), y: 18..42 (h=24)
+    expect(hardRes.dirtyRect).toEqual({ x: 8, y: 18, w: 104, h: 24 });
+    expect(strokeOps.some(op => op.type === "moveTo" && op.args[0] === 20 && op.args[1] === 30)).toBe(true);
+    expect(strokeOps.some(op => op.type === "lineTo" && op.args[0] === 100 && op.args[1] === 30)).toBe(true);
+    expect(strokeOps.some(op => op.type === "stroke" && op.args[0] === "black" && op.args[1] === 20)).toBe(true);
+
+    // Soft/translucent 2-point straight segment interpolates dabs along the line
+    strokeOps.length = 0;
+    const softStroke: MaskCommand = {
+      kind: "stroke",
+      eraser: true,
+      brush: 10,
+      hardness: 50,
+      opacity: 80,
+      points: [
+        { x: 10, y: 10 },
+        { x: 30, y: 10 }
+      ]
+    };
+    const softRes = drawCommand(ctx, softStroke, width, height);
+    // pad = ceil(10 / 2) + 2 = 7 => x: 3..37 (w=34), y: 3..17 (h=14)
+    expect(softRes.dirtyRect).toEqual({ x: 3, y: 3, w: 34, h: 14 });
+    const arcs = strokeOps.filter(op => op.type === "arc");
+    expect(arcs.length).toBeGreaterThan(2);
+    expect(arcs[0].args).toEqual([10, 10, 5]);
+    expect(arcs[arcs.length - 1].args).toEqual([30, 10, 5]);
+  });
 });

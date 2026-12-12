@@ -412,6 +412,50 @@ describe("applyCloneDab", () => {
     expect(working[transOff]).toBe(0);
   });
 
+  it("interpolates a 2-point straight segment with fixed source offset and returns the union dirty rect", () => {
+    const w = 32;
+    const h = 16;
+    const src = new Uint8ClampedArray(w * h * 4);
+    const dst = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const off = (y * w + x) * 4;
+        // Source encodes x-coordinate in R channel so we verify offset alignment along the line
+        src[off] = x * 8;
+        src[off + 1] = 120;
+        src[off + 2] = 40;
+        src[off + 3] = 255;
+
+        dst[off] = 10;
+        dst[off + 1] = 10;
+        dst[off + 2] = 10;
+        dst[off + 3] = 255;
+      }
+    }
+
+    const maskAlpha = new Uint8Array(w * h);
+    // Straight horizontal segment from (10, 8) to (22, 8) with source offset (-6, 0) and brush diameter 4 (radius 2)
+    const dirty = applyCloneStrokeSegment(src, dst, w, h, 10, 8, 22, 8, -6, 0, 4, 100, 100, maskAlpha, dst);
+    expect(dirty).not.toBeNull();
+    // Union dirty rect should span from (10 - 2) to (22 + 2) horizontally and (8 - 2) to (8 + 2) vertically
+    expect(dirty!.x).toBeLessThanOrEqual(9);
+    expect(dirty!.x + dirty!.w - 1).toBeGreaterThanOrEqual(23);
+    expect(dirty!.y).toBeLessThanOrEqual(7);
+    expect(dirty!.y + dirty!.h - 1).toBeGreaterThanOrEqual(9);
+
+    // Every pixel along the straight centerline y=8, x=10..22 should sample from (x - 6, 8)
+    for (let x = 10; x <= 22; x++) {
+      const off = (8 * w + x) * 4;
+      expect(dst[off]).toBe((x - 6) * 8);
+      expect(dst[off + 1]).toBe(120);
+      expect(maskAlpha[8 * w + x]).toBe(255);
+    }
+
+    // Pixels well outside the segment remain untouched
+    expect(dst[0]).toBe(10);
+    expect(dst[(15 * w + 31) * 4]).toBe(10);
+  });
+
   it("returns null for zero opacity or out-of-bounds source", () => {
     const buf = new Uint8ClampedArray(4 * 4 * 4).fill(255);
     expect(

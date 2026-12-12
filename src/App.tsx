@@ -200,6 +200,15 @@ import {
   stepMaskCommand
 } from "./utils/maskReplay";
 import {
+  clearStrokeAnchor,
+  clearStrokeAnchors,
+  createStrokeAnchorState,
+  getCutoutAnchorTool,
+  resolveShiftClickSegment,
+  setStrokeAnchor,
+  type StrokeAnchorMap
+} from "./utils/strokeAnchor";
+import {
   blobToCanvas,
   canvasToBlob,
   clearAllSessions,
@@ -800,6 +809,7 @@ export default function App() {
   const panningRef = useRef(false);
   const panStartRef = useRef<Point>({ x: 0, y: 0 });
   const lastPtRef = useRef<Point | null>(null);
+  const strokeAnchorRef = useRef<StrokeAnchorMap>(createStrokeAnchorState());
   const shapeStartRef = useRef<Point | null>(null);
   const lassoPtsRef = useRef<Point[]>([]);
   const slidingRef = useRef(false);
@@ -1192,6 +1202,7 @@ export default function App() {
   const undo = useCallback(() => {
     if (busy || commandIdxRef.current <= 0) return;
     clearActiveSeed();
+    strokeAnchorRef.current = createStrokeAnchorState();
     commandIdxRef.current -= 1;
     replayMask(commandIdxRef.current);
     syncHistoryFlags();
@@ -1202,6 +1213,7 @@ export default function App() {
   const redo = useCallback(() => {
     if (busy || commandIdxRef.current >= commandsRef.current.length) return;
     clearActiveSeed();
+    strokeAnchorRef.current = createStrokeAnchorState();
     commandIdxRef.current += 1;
     replayMask(commandIdxRef.current);
     syncHistoryFlags();
@@ -1250,6 +1262,7 @@ export default function App() {
 
       const prevBaseW = base.width;
       const prevBaseH = base.height;
+      strokeAnchorRef.current = createStrokeAnchorState();
       base.width = mask.width = overlay.width = source.width;
       base.height = mask.height = overlay.height = source.height;
       if (prevBaseW !== source.width || prevBaseH !== source.height) {
@@ -1396,6 +1409,7 @@ export default function App() {
 
   const undoEdit = useCallback(() => {
     if (busy || docStateIdxRef.current <= 0) return;
+    strokeAnchorRef.current = createStrokeAnchorState();
     saveActiveMaskHistory();
     docStateIdxRef.current -= 1;
     const state = docStatesRef.current[docStateIdxRef.current];
@@ -1409,6 +1423,7 @@ export default function App() {
 
   const redoEdit = useCallback(() => {
     if (busy || docStateIdxRef.current >= docStatesRef.current.length - 1) return;
+    strokeAnchorRef.current = createStrokeAnchorState();
     saveActiveMaskHistory();
     docStateIdxRef.current += 1;
     const state = docStatesRef.current[docStateIdxRef.current];
@@ -1561,6 +1576,7 @@ export default function App() {
       cutoutFullResDirtyRef.current = false;
       cutoutBlurCacheRef.current = null;
       cutoutLastPtRef.current = null;
+      strokeAnchorRef.current = createStrokeAnchorState();
       resetCutoutHistory();
       setCutoutActive(false);
       setCutoutHasTouchup(false);
@@ -1698,6 +1714,7 @@ export default function App() {
 
   const undoCutoutTouchup = useCallback(() => {
     if (busy || !cutoutActive || cutoutCommandIdxRef.current <= 0) return;
+    strokeAnchorRef.current = createStrokeAnchorState();
     cutoutCommandIdxRef.current -= 1;
     replayCutoutTouchup(cutoutCommandIdxRef.current);
     syncHistoryFlags();
@@ -1706,6 +1723,7 @@ export default function App() {
 
   const redoCutoutTouchup = useCallback(() => {
     if (busy || !cutoutActive || cutoutCommandIdxRef.current >= cutoutCommandsRef.current.length) return;
+    strokeAnchorRef.current = createStrokeAnchorState();
     cutoutCommandIdxRef.current += 1;
     replayCutoutTouchup(cutoutCommandIdxRef.current);
     syncHistoryFlags();
@@ -3302,6 +3320,7 @@ export default function App() {
     }
     activeStrokeRef.current = [];
     lastPtRef.current = null;
+    strokeAnchorRef.current = createStrokeAnchorState();
     shapeStartRef.current = null;
     lassoPtsRef.current = [];
     cutoutLastPtRef.current = null;
@@ -3368,6 +3387,10 @@ export default function App() {
     },
     [paintOverlay, retouchSettings, showResult, tool, workspace]
   );
+
+  useEffect(() => {
+    strokeAnchorRef.current = createStrokeAnchorState();
+  }, [tool, cutoutBrushMode]);
 
   useEffect(() => {
     if (workspace === "restore" && !showResult && (tool === "clone" || tool === "heal")) {
@@ -3768,6 +3791,7 @@ export default function App() {
     }
 
     clearActiveSeed();
+    strokeAnchorRef.current = createStrokeAnchorState();
     const requestId = ++maskReqIdRef.current;
     const activeDocId = docIdRef.current;
     const mctx = mask.getContext("2d", { willReadFrequently: true })!;
@@ -4058,6 +4082,7 @@ export default function App() {
         retouchSourceRef.current = clampedPt;
         retouchAlignedOffsetRef.current = null;
         retouchHoverPtRef.current = clampedPt;
+        strokeAnchorRef.current = clearStrokeAnchors(strokeAnchorRef.current, ["clone", "heal"]);
         setRetouchSource(clampedPt);
         setPickingRetouchSource(false);
         setMessage(`Retouch source set at (${clampedPt.x}, ${clampedPt.y}). Drag on the canvas to ${tool === "clone" ? "clone" : "heal"}.`);
@@ -4082,15 +4107,17 @@ export default function App() {
       e.currentTarget.setPointerCapture(e.pointerId);
 
       const settings = tool === "heal" ? retouchSettings.heal : retouchSettings.clone;
-      const anchor = retouchSourceRef.current;
+      const sourceAnchor = retouchSourceRef.current;
+      const segment = resolveShiftClickSegment(strokeAnchorRef.current, tool, p, e.shiftKey);
+      const strokeStart = segment[0];
       let offsetX: number;
       let offsetY: number;
       if (settings.aligned && retouchAlignedOffsetRef.current) {
         offsetX = retouchAlignedOffsetRef.current.x;
         offsetY = retouchAlignedOffsetRef.current.y;
       } else {
-        offsetX = anchor.x - p.x;
-        offsetY = anchor.y - p.y;
+        offsetX = sourceAnchor.x - strokeStart.x;
+        offsetY = sourceAnchor.y - strokeStart.y;
         if (settings.aligned) {
           retouchAlignedOffsetRef.current = { x: offsetX, y: offsetY };
         }
@@ -4102,19 +4129,38 @@ export default function App() {
       const workingRgba = new Uint8ClampedArray(preStrokeRgba);
       const maskAlpha = new Uint8Array(w * h);
 
-      const dirty = applyCloneDab(preStrokeRgba, workingRgba, {
-        width: w,
-        height: h,
-        dstX: p.x,
-        dstY: p.y,
-        srcX: p.x + offsetX,
-        srcY: p.y + offsetY,
-        radius: Math.max(0.5, settings.brush / 2),
-        hardness: settings.hardness,
-        opacity: settings.opacity,
-        maskAlpha,
-        baseRgba: preStrokeRgba
-      });
+      const dirty =
+        segment.length === 2
+          ? applyCloneStrokeSegment(
+              preStrokeRgba,
+              workingRgba,
+              w,
+              h,
+              segment[0].x,
+              segment[0].y,
+              segment[1].x,
+              segment[1].y,
+              offsetX,
+              offsetY,
+              settings.brush,
+              settings.hardness,
+              settings.opacity,
+              maskAlpha,
+              preStrokeRgba
+            )
+          : applyCloneDab(preStrokeRgba, workingRgba, {
+              width: w,
+              height: h,
+              dstX: p.x,
+              dstY: p.y,
+              srcX: p.x + offsetX,
+              srcY: p.y + offsetY,
+              radius: Math.max(0.5, settings.brush / 2),
+              hardness: settings.hardness,
+              opacity: settings.opacity,
+              maskAlpha,
+              baseRgba: preStrokeRgba
+            });
 
       if (dirty) {
         const patch = new ImageData(dirty.w, dirty.h);
@@ -4151,9 +4197,11 @@ export default function App() {
     e.currentTarget.setPointerCapture(e.pointerId);
 
     if (canPaintCutout) {
+      const cutoutTool = getCutoutAnchorTool(cutoutBrushMode);
+      const segment = resolveShiftClickSegment(strokeAnchorRef.current, cutoutTool, p, e.shiftKey);
       cutoutLastPtRef.current = p;
-      cutoutActiveStrokeRef.current = [p];
-      drawCutoutTouchupStroke([p]);
+      cutoutActiveStrokeRef.current = segment;
+      drawCutoutTouchupStroke(segment);
       return;
     }
 
@@ -4175,12 +4223,24 @@ export default function App() {
     }
 
     if (tool === "brush" || tool === "eraser") {
+      const segment = resolveShiftClickSegment(strokeAnchorRef.current, tool, p, e.shiftKey);
       lastPtRef.current = p;
-      activeStrokeRef.current = [p];
+      activeStrokeRef.current = segment;
       const ctx = maskCanvas.current.getContext("2d")!;
-      drawDab(ctx, p.x, p.y, brush / 2, tool === "eraser", hardness, opacity);
       const r = Math.ceil(brush / 2) + 2;
-      const dirty: Rect = { x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 };
+      let dirty: Rect;
+      if (segment.length === 2) {
+        drawStrokePath(ctx, segment, brush, tool === "eraser", hardness, opacity);
+        const [a, b] = segment;
+        const minX = Math.min(a.x, b.x) - r;
+        const minY = Math.min(a.y, b.y) - r;
+        const maxX = Math.max(a.x, b.x) + r;
+        const maxY = Math.max(a.y, b.y) + r;
+        dirty = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+      } else {
+        drawDab(ctx, p.x, p.y, brush / 2, tool === "eraser", hardness, opacity);
+        dirty = { x: p.x - r, y: p.y - r, w: r * 2, h: r * 2 };
+      }
       if (tool === "brush") setMaskBounds(mergeBounds(maskBoundsRef.current, dirty));
       paintOverlay(dirty);
     } else if (tool === "box") {
@@ -4360,6 +4420,11 @@ export default function App() {
       cutoutActiveStrokeRef.current = [];
       if (pts.length > 0) {
         pushCutoutCommand({ kind: "stroke", mode: cutoutBrushMode, size: cutoutBrushSize, points: pts });
+        strokeAnchorRef.current = setStrokeAnchor(
+          strokeAnchorRef.current,
+          getCutoutAnchorTool(cutoutBrushMode),
+          pts[pts.length - 1]
+        );
       }
       if (cutoutRafRef.current !== null) {
         cancelAnimationFrame(cutoutRafRef.current);
@@ -4430,6 +4495,7 @@ export default function App() {
           existingMaskCopy,
           { preserveViewport: true }
         );
+        strokeAnchorRef.current = setStrokeAnchor(strokeAnchorRef.current, "clone", active.lastPt);
         setMessage("Committed Clone Stamp stroke to Edit History.");
         renderRetouchOverlay(p);
         return;
@@ -4490,10 +4556,12 @@ export default function App() {
             existingMaskCopy,
             { preserveViewport: true }
           );
+          strokeAnchorRef.current = setStrokeAnchor(strokeAnchorRef.current, "heal", active.lastPt);
           setStatus("ready");
           setProgress(null);
           setMessage("Committed Healing Brush stroke to Edit History.");
         } catch (err) {
+          strokeAnchorRef.current = clearStrokeAnchor(strokeAnchorRef.current, "heal");
           if (active.docId === docIdRef.current && imageCanvas.current) {
             const bctx = imageCanvas.current.getContext("2d");
             if (bctx) {
@@ -4526,6 +4594,7 @@ export default function App() {
       activeStrokeRef.current = [];
       if (pts.length > 0) {
         pushCommand({ kind: "stroke", eraser: tool === "eraser", brush, hardness, opacity, points: pts });
+        strokeAnchorRef.current = setStrokeAnchor(strokeAnchorRef.current, tool, pts[pts.length - 1]);
         if (tool === "eraser") recomputeBoundsFromMask(maskBoundsRef.current);
       }
     } else if (tool === "box" && shapeStartRef.current) {
@@ -4732,6 +4801,7 @@ export default function App() {
     setCropCursor("crosshair");
     setCropWInput("");
     setCropHInput("");
+    strokeAnchorRef.current = createStrokeAnchorState();
     paintOverlay(null);
 
     workspaceRef.current = nextTab;
@@ -4772,6 +4842,7 @@ export default function App() {
     const mask = maskCanvas.current;
     if (!mask) return;
     clearActiveSeed();
+    strokeAnchorRef.current = createStrokeAnchorState();
     const ctx = mask.getContext("2d")!;
     ctx.fillStyle = "white";
     ctx.fillRect(0, 0, mask.width, mask.height);
@@ -4785,6 +4856,7 @@ export default function App() {
     const mask = maskCanvas.current;
     if (!mask) return;
     clearActiveSeed();
+    strokeAnchorRef.current = createStrokeAnchorState();
     drawCommand(mask.getContext("2d")!, { kind: "invert" }, mask.width, mask.height);
     recomputeBoundsFromMask();
     pushCommand({ kind: "invert" });
@@ -4796,6 +4868,7 @@ export default function App() {
     const mask = maskCanvas.current;
     if (!mask) return;
     clearActiveSeed();
+    strokeAnchorRef.current = createStrokeAnchorState();
     drawCommand(mask.getContext("2d")!, { kind: "selectAll" }, mask.width, mask.height);
     setMaskBounds({ x: 0, y: 0, w: mask.width, h: mask.height });
     pushCommand({ kind: "selectAll" });
@@ -4824,6 +4897,7 @@ export default function App() {
     img.onload = () => {
       URL.revokeObjectURL(url);
       clearActiveSeed();
+      strokeAnchorRef.current = createStrokeAnchorState();
       const mask = maskCanvas.current!;
       mask.getContext("2d")!.drawImage(img, 0, 0, mask.width, mask.height);
       const cp = document.createElement("canvas");
@@ -6460,6 +6534,7 @@ export default function App() {
   function clearCutoutTouchups() {
     const tCanvas = cutoutTouchupCanvasRef.current;
     if (!tCanvas || !cutoutHasTouchupRef.current) return;
+    strokeAnchorRef.current = createStrokeAnchorState();
     if (cutoutRafRef.current !== null) {
       cancelAnimationFrame(cutoutRafRef.current);
       cutoutRafRef.current = null;
