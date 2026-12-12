@@ -19,8 +19,10 @@ import {
   drawTextOnCanvas,
   evaluateMonotoneCurve,
   expandCanvasForOutpaint,
+  getDefaultAdjustmentValue,
   isDefaultAdjustments,
   MAX_PREVIEW_PROXY_EDGE,
+  NUMERIC_ADJUSTMENT_KEYS,
   rgbToHex,
   scaleAdjustmentsForProxy,
   TEXT_LINE_HEIGHT_MULTIPLIER
@@ -1039,6 +1041,15 @@ describe("Unified CPU LUT pipeline: Levels, Curves, HSL, Auto Tone & Presets", (
       if (origCreateElement && globalThis.document) {
         globalThis.document.createElement = origCreateElement;
       }
+    }
+  });
+
+  it("returns default values for all 14 numeric color slider keys", () => {
+    expect(NUMERIC_ADJUSTMENT_KEYS).toHaveLength(14);
+    for (const key of NUMERIC_ADJUSTMENT_KEYS) {
+      const expected = key === "pixelate" ? 1 : 0;
+      expect(getDefaultAdjustmentValue(key)).toBe(expected);
+      expect(getDefaultAdjustmentValue(key)).toBe(DEFAULT_ADJUSTMENTS[key]);
     }
   });
 });
