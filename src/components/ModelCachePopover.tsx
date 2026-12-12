@@ -353,7 +353,7 @@ export function ModelCachePopover({
         aria-controls="models-cache-popover"
         aria-label={triggerDownload ? triggerDownload.ariaLabel : undefined}
         onClick={() => setOpen(v => !v)}
-        title={triggerDownload ? triggerDownload.title : RUNTIME_COPY.triggerTitle}
+        title={triggerDownload ? triggerDownload.title : DEFAULT_TRIGGER_TITLE}
       >
         <svg
           width="14"

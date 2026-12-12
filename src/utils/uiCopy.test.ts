@@ -38,6 +38,7 @@ describe("uiCopy centralized plain-language registry", () => {
     expect(ENHANCE_MODE_ORDER).toEqual([
       "sharpen",
       "sharpen_grain",
+      "colorize",
       "denoise",
       "face_restore",
       "span2x",

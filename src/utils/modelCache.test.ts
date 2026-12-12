@@ -41,10 +41,10 @@ describe("formatApproxCacheSize and getRemainingDownloadBytes", () => {
       .filter(entry => entry.key !== "migan" && entry.key !== "cutout")
       .reduce((sum, entry) => sum + entry.maxBytes, 0);
     expect(getRemainingDownloadBytes(entries)).toBe(expected);
-    expect(formatApproxCacheSize(getRemainingDownloadBytes(entries))).toBe("~225 MB");
+    expect(formatApproxCacheSize(getRemainingDownloadBytes(entries))).toBe("~354 MB");
   });
 
-  it("uses plain-language names and descriptions for all 9 catalog entries while preserving cache key", () => {
+  it("uses plain-language names and descriptions for all 10 catalog entries while preserving cache key", () => {
     expect(MODEL_CACHE_NAME).toBe("migan-model-v2");
     const forbiddenAcronyms = /\b(ORMBG|RealPLKSR|YuNet|SlimSAM|ClearReality|CodeFormer|SPAN)\b/;
     for (const entry of MODEL_CATALOG_LIST) {
@@ -85,7 +85,7 @@ describe("modelCache Cache Storage helpers", () => {
       expect(entry.sha256).toBe(manifestEntry.sha256);
       expect(entry.displayName.trim().length).toBeGreaterThan(0);
       expect(entry.taskSummary.trim().length).toBeGreaterThan(10);
-      expect(entry.technicalName).toBe(entry.name);
+      expect(entry.technicalName.trim().length).toBeGreaterThan(0);
       expect(entry.displayName).not.toMatch(/MI-GAN|SPAN|ClearReality|ORMBG|RealPLKSR|YuNet|CodeFormer|SlimSAM/);
     }
   });

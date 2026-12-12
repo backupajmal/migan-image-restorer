@@ -2454,9 +2454,7 @@ export default function App() {
       setResultCanvas(cutoutPreviewCanvasRef.current);
       cutoutFullResDirtyRef.current = false;
       return cutoutPreviewCanvasRef.current;
-    },
-    [setResultCanvas]
-  );
+    }, [setResultCanvas]);
 
   // Live update Cutout compositor preview on backdrop, drop shadow, or edge refinement changes
   useEffect(() => {
@@ -2472,7 +2470,7 @@ export default function App() {
       if (showResult) {
         const fullRes = materializeFullResCutout(cutoutFeather, cutoutThreshold, cutoutShiftEdge, cutoutDecontaminate);
         if (fullRes) {
-          resultCanvasRef.current = fullRes;
+          setResultCanvas(fullRes);
           setCompareRevision(r => r + 1);
         }
       }
@@ -2620,7 +2618,7 @@ export default function App() {
       requestControllerRef.current = null;
       maskWorkerRef.current?.terminate();
       beforeCanvasRef.current = null;
-      resultCanvasRef.current = null;
+      setResultCanvas(null);
       for (const item of batchItemsRef.current) {
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.outputThumbnailUrl) URL.revokeObjectURL(item.outputThumbnailUrl);

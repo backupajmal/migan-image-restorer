@@ -175,15 +175,6 @@ export async function prepareExportBlob(
         } else {
           fitStatus = "exceeded";
         }
-        if (cache && fittedCacheParams) {
-          cache.setFittedResult(fittedCacheParams, {
-            blob,
-            width: outWidth,
-            height: outHeight,
-            effectiveQuality,
-            note
-          });
-        }
       } finally {
         if (fit.allocatedCanvas) {
           fit.allocatedCanvas.width = 0;
@@ -214,6 +205,16 @@ export async function prepareExportBlob(
 
   if (metadataNotice) {
     note = note ? `${note} ${metadataNotice}` : metadataNotice;
+  }
+
+  if (cache && fittedCacheParams && fitStatus === "fitted") {
+    cache.setFittedResult(fittedCacheParams, {
+      blob,
+      width: outWidth,
+      height: outHeight,
+      effectiveQuality,
+      note
+    });
   }
 
   return {

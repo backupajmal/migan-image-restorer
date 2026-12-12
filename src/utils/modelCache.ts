@@ -33,7 +33,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   migan: {
     key: "migan",
     description: "Removes brushed objects and fills outpaint borders",
-    name: "MI-GAN",
+    name: "Object Removal & Fill",
     displayName: "Object Removal & Fill",
     taskSummary: "Removes objects and fills expanded edges",
     technicalName: "MI-GAN",
@@ -45,7 +45,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   span2x: {
     key: "span2x",
     description: "Doubles image resolution with AI detail",
-    name: "2x Upscale SPAN",
+    name: "2× AI Upscaler",
     displayName: "2× AI Upscaler",
     taskSummary: "Doubles image resolution with sharp detail",
     technicalName: "2x Upscale SPAN",
@@ -57,7 +57,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   span4x: {
     key: "span4x",
     description: "Quadruples image resolution with AI detail",
-    name: "4x ClearReality SPAN",
+    name: "4× AI Upscaler",
     displayName: "4× AI Upscaler",
     taskSummary: "Quadruples resolution for clean enlargements",
     technicalName: "4x ClearReality SPAN",
@@ -69,7 +69,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   cutout: {
     key: "cutout",
     description: "Separates subjects from backgrounds",
-    name: "ORMBG Cutout",
+    name: "Background Cutout",
     displayName: "Background Cutout",
     taskSummary: "Separates subjects from backgrounds locally",
     technicalName: "ORMBG Cutout",
@@ -81,7 +81,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   denoise: {
     key: "denoise",
     description: "Reduces image noise while preserving detail",
-    name: "1× AI Denoise RealPLKSR",
+    name: "AI Denoise",
     displayName: "AI Denoise",
     taskSummary: "Reduces sensor noise and compression artifacts",
     technicalName: "1× AI Denoise RealPLKSR",
@@ -93,7 +93,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   faceDetect: {
     key: "faceDetect",
     description: "Locates faces before restoration",
-    name: "YuNet Face Detector",
+    name: "Face Detection",
     displayName: "Face Detection",
     taskSummary: "Locates faces automatically for portrait restoration",
     technicalName: "YuNet Face Detector",
@@ -105,7 +105,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   faceRestore: {
     key: "faceRestore",
     description: "Restores blurry or degraded facial details",
-    name: "CodeFormer Face Restorer",
+    name: "Face Restoration",
     displayName: "Face Restoration",
     taskSummary: "Sharpens and restores blurry portrait faces",
     technicalName: "CodeFormer Face Restorer",
@@ -117,7 +117,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   samEncoder: {
     key: "samEncoder",
     description: "Analyzes image regions for click-to-select",
-    name: "SlimSAM Encoder",
+    name: "Smart Selection Encoder",
     displayName: "Smart Selection Encoder",
     taskSummary: "Analyzes image regions for click-to-select masks",
     technicalName: "SlimSAM Encoder",
@@ -129,7 +129,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   samDecoder: {
     key: "samDecoder",
     description: "Generates selection masks from your clicks",
-    name: "SlimSAM Decoder",
+    name: "Smart Selection Decoder",
     displayName: "Smart Selection Decoder",
     taskSummary: "Refines object masks from include/exclude clicks",
     technicalName: "SlimSAM Decoder",
@@ -140,7 +140,7 @@ export const MODEL_CATALOG: Record<ModelKey, ModelCatalogEntry> = {
   },
   colorize: {
     key: "colorize",
-    name: "DDColor Tiny",
+    name: "AI Photo Colorizer",
     displayName: "AI Photo Colorizer",
     taskSummary: "Adds natural color to monochrome or faded photos",
     technicalName: "DDColor Tiny",
