@@ -4,6 +4,7 @@ import {
   BRUSH_MAX_SIZE,
   BRUSH_MIN_SIZE,
   BRUSH_SIZE_STEP,
+  canTriggerExportShortcut,
   CUTOUT_BRUSH_MAX_SIZE,
   DEFAULT_SINGLE_KEY_SHORTCUT_MODE,
   formatCharacterShortcutHint,
@@ -12,6 +13,7 @@ import {
   getSingleKeyShortcutModeAnnouncement,
   hasShortcutModifier,
   isEditableTarget,
+  isExportShortcut,
   isInteractiveSpaceTarget,
   loadSingleKeyShortcutMode,
   matchesCharacterShortcutMode,
@@ -24,6 +26,7 @@ import {
   saveSingleKeyShortcutMode,
   SINGLE_KEY_SHORTCUT_MODE_STORAGE_KEY,
   TOOL_SHORTCUT_KEYS,
+  type ExportShortcutContext,
   type ShortcutStorageLike,
   type UndoRedoRoutingContext
 } from "./keyboardShortcuts";
@@ -703,5 +706,72 @@ describe("character shortcut modes (single, alt-shift, off) and macOS event.code
     expect(resolveZoomShortcut({ key: "‚", code: "Digit0", altKey: true, shiftKey: true }, "alt-shift")).toBe("fit");
     expect(resolveZoomShortcut({ key: "!", code: "Digit1", altKey: true, shiftKey: true }, "alt-shift")).toBe("actual");
     expect(resolveZoomShortcut({ key: "⁄", code: "Digit1", altKey: true, shiftKey: true }, "alt-shift")).toBe("actual");
+  });
+});
+
+describe("isExportShortcut", () => {
+  it("matches Ctrl/Cmd+S, Ctrl/Cmd+Shift+S, and Ctrl/Cmd+Shift+E case-insensitively", () => {
+    expect(isExportShortcut({ key: "s", ctrlKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "S", ctrlKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "s", metaKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "S", metaKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "s", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "S", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "s", metaKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "S", metaKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "e", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "E", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "e", metaKey: true, shiftKey: true })).toBe(true);
+    expect(isExportShortcut({ key: "E", metaKey: true, shiftKey: true })).toBe(true);
+  });
+
+  it("ignores unmodified S/E, Shift-only S/E, Ctrl/Cmd+E without Shift, Alt combinations, and unrelated keys", () => {
+    expect(isExportShortcut({ key: "s" })).toBe(false);
+    expect(isExportShortcut({ key: "S" })).toBe(false);
+    expect(isExportShortcut({ key: "s", shiftKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "e" })).toBe(false);
+    expect(isExportShortcut({ key: "E", shiftKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "e", ctrlKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "e", metaKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "s", ctrlKey: true, altKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "s", metaKey: true, altKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "s", ctrlKey: true, shiftKey: true, altKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "e", ctrlKey: true, shiftKey: true, altKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "e", metaKey: true, shiftKey: true, altKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "c", ctrlKey: true })).toBe(false);
+    expect(isExportShortcut({ key: "z", metaKey: true, shiftKey: true })).toBe(false);
+  });
+});
+
+function createExportContext(overrides: Partial<ExportShortcutContext> = {}): ExportShortcutContext {
+  return {
+    hasImage: true,
+    workspace: "restore",
+    busy: false,
+    showExport: false,
+    showProjectsDrawer: false,
+    textActive: false,
+    pendingSwitch: false,
+    pendingWorkspaceTab: false,
+    ...overrides
+  };
+}
+
+describe("canTriggerExportShortcut", () => {
+  it("allows export in single-image workspaces when an image is loaded and nothing is blocking", () => {
+    for (const workspace of ["restore", "edit", "expand", "enhance", "cutout"] as const) {
+      expect(canTriggerExportShortcut(createExportContext({ workspace }))).toBe(true);
+    }
+  });
+
+  it("blocks export when no image is loaded, in batch mode, when busy, or when modals/text editing are active", () => {
+    expect(canTriggerExportShortcut(createExportContext({ hasImage: false }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ workspace: "batch" }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ busy: true }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ showExport: true }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ showProjectsDrawer: true }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ textActive: true }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ pendingSwitch: true }))).toBe(false);
+    expect(canTriggerExportShortcut(createExportContext({ pendingWorkspaceTab: true }))).toBe(false);
   });
 });

@@ -332,3 +332,38 @@ export function formatEditHistoryTooltip(
   const trimmed = targetLabel?.trim();
   return trimmed ? `${action}: ${trimmed} (${shortcut})` : `${action} (${shortcut})`;
 }
+
+export interface ExportShortcutContext {
+  hasImage: boolean;
+  workspace: WorkspaceTab;
+  busy: boolean;
+  showExport: boolean;
+  showProjectsDrawer?: boolean;
+  textActive?: boolean;
+  pendingSwitch?: boolean;
+  pendingWorkspaceTab?: boolean;
+}
+
+export function isExportShortcut(e: KeyEventLike): boolean {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return false;
+  const key = e.key.toLowerCase();
+  if (key === "s") return true;
+  if (key === "e" && Boolean(e.shiftKey)) return true;
+  return false;
+}
+
+export function canTriggerExportShortcut(ctx: ExportShortcutContext): boolean {
+  if (!ctx.hasImage) return false;
+  if (ctx.workspace === "batch") return false;
+  if (
+    ctx.busy ||
+    ctx.showExport ||
+    ctx.showProjectsDrawer ||
+    ctx.textActive ||
+    ctx.pendingSwitch ||
+    ctx.pendingWorkspaceTab
+  ) {
+    return false;
+  }
+  return true;
+}
