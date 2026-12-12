@@ -11231,7 +11231,7 @@ export default function App() {
           <aside className="inspector" inert={showProjectsDrawer}>
             {workspace === "restore" && (
               <>
-                <div className="insp-scroll">
+                <div className="insp-scroll" tabIndex={0} role="region" aria-label="Restore inspector controls">
                 <div className="insp-section">
                   <div className="insp-title">Selection Tool</div>
                   <div className="tool-pills">
@@ -11862,7 +11862,7 @@ export default function App() {
                     <HistogramView data={histogram} />
                   </div>
                 )}
-                <div className="insp-scroll" ref={editInspScrollRef}>
+                <div className="insp-scroll" ref={editInspScrollRef} tabIndex={0} role="region" aria-label="Edit inspector controls">
                 <div className="insp-section accordion-card" ref={el => { editSectionCardRefs.current.crop = el; }}>
                   <button
                     type="button"
@@ -13194,7 +13194,7 @@ export default function App() {
               const hasAnyExpand = hasOutpaintPadding(activeBorders);
               return (
               <>
-                <div className="insp-scroll insp-scroll--outpaint">
+                <div className="insp-scroll insp-scroll--outpaint" tabIndex={0} role="region" aria-label="Outpaint inspector controls">
                 <div className="insp-section">
                   <div className="insp-title">Aspect Ratio & Quick Presets</div>
                   <div className="tool-pills">
@@ -13294,7 +13294,7 @@ export default function App() {
 
             {workspace === "enhance" && (
               <>
-                <div className="insp-scroll">
+                <div className="insp-scroll" tabIndex={0} role="region" aria-label="Enhance inspector controls">
                 <div className="insp-section">
                   <div className="face-picker-mode-head">
                     <div className="insp-title">Enhancement Mode</div>
@@ -13631,7 +13631,7 @@ export default function App() {
 
             {workspace === "cutout" && (
               <>
-                <div className="insp-scroll">
+                <div className="insp-scroll" tabIndex={0} role="region" aria-label="Cutout inspector controls">
                 {!cutoutActive ? (
                   <div className="insp-section cutout-prerun-card">
                     <div className="insp-title">Ready to Remove Background</div>
