@@ -3,6 +3,7 @@ import { applySharpenAndGrain } from "./compositing";
 import {
   applyAlphaMatteToRgba,
   compositeCutoutResult,
+  decontaminateForegroundRgba,
   DEFAULT_CUTOUT_OUTLINE,
   DEFAULT_CUTOUT_TRIM,
   refineAlphaMatte,
@@ -88,6 +89,8 @@ export interface BatchRecipe {
     feather: number;
     outline?: CutoutOutlineOptions;
     trimToSubject?: CutoutTrimOptions;
+    shiftEdge?: number;
+    decontaminate?: number;
   };
   enhancement: {
     enabled: boolean;
@@ -1015,13 +1018,21 @@ export class BatchQueueRunner {
           if (signal.aborted) throw new BatchCancelledError();
 
           const rawAlpha = new Uint8ClampedArray(cutoutRes.alpha);
+          const shiftEdge = recipe.cutout.shiftEdge ?? 0;
+          const decontaminate = recipe.cutout.decontaminate ?? 0;
           const refinedMatte = refineAlphaMatte(
             rawAlpha,
             cutoutRes.width,
             cutoutRes.height,
             recipe.cutout.threshold,
-            recipe.cutout.feather
+            recipe.cutout.feather,
+            undefined,
+            shiftEdge
           );
+          const fgRgba =
+            decontaminate > 0
+              ? decontaminateForegroundRgba(srcRgba, refinedMatte, cutoutRes.width, cutoutRes.height, decontaminate)
+              : srcRgba;
           const outlineOpt = recipe.cutout.outline;
           const trimOpt = recipe.cutout.trimToSubject;
           const outlineActive = Boolean(
@@ -1035,7 +1046,7 @@ export class BatchQueueRunner {
 
           if (outlineActive || trimActive) {
             const composited = compositeCutoutResult(
-              srcRgba,
+              fgRgba,
               refinedMatte,
               cutoutRes.width,
               cutoutRes.height,
@@ -1049,9 +1060,8 @@ export class BatchQueueRunner {
             outWidth = composited.width;
             outHeight = composited.height;
           } else {
-            outRgba = applyAlphaMatteToRgba(srcRgba, refinedMatte);
+            outRgba = applyAlphaMatteToRgba(fgRgba, refinedMatte);
           }
-
           const next = createCanvasFromRgbaFn(
             outRgba.buffer as ArrayBuffer,
             outWidth,

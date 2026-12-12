@@ -309,7 +309,13 @@ export function sanitizeBatchRecipe(raw: unknown): BatchRecipe {
       trimToSubject: {
         enabled: asBool(cutoutTrimRaw.enabled, DEFAULT_CUTOUT_TRIM.enabled),
         padding: Math.round(clampNumber(cutoutTrimRaw.padding, 0, 256, DEFAULT_CUTOUT_TRIM.padding))
-      }
+      },
+      ...(cutoutRaw.shiftEdge !== undefined
+        ? { shiftEdge: clampNumber(cutoutRaw.shiftEdge, -10, 10, 0) }
+        : {}),
+      ...(cutoutRaw.decontaminate !== undefined
+        ? { decontaminate: clampNumber(cutoutRaw.decontaminate, 0, 100, 0) }
+        : {})
     },
     enhancement: {
       enabled: asBool(enhRaw.enabled, DEFAULT_BATCH_RECIPE.enhancement.enabled),
