@@ -1,12 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
+  formatApproxCacheSize,
   formatCacheSize,
+  getRemainingDownloadBytes,
   inspectModelCache,
   MODEL_CACHE_NAME,
+  MODEL_CATALOG,
   type ModelCacheInspection,
   type ModelKey
 } from "../utils/modelCache";
 import { isAbortError } from "../worker/requestController";
+import { RUNTIME_COPY } from "../utils/uiCopy";
 
 export interface ModelDownloadProgress {
   loaded: number;
@@ -14,11 +18,84 @@ export interface ModelDownloadProgress {
   statusText?: string;
 }
 
-interface ActiveModelDownload {
+export interface ActiveModelDownload {
   key: ModelKey;
   loaded: number;
   total: number;
   statusText: string;
+}
+
+export interface DownloadBatchStep {
+  current: number;
+  total: number;
+}
+
+export type ConfirmingClearTarget = ModelKey | "all" | null;
+
+export interface TriggerDownloadSummary {
+  badgeText: string;
+  pct: number | null;
+  ariaLabel: string;
+  title: string;
+}
+
+export const DEFAULT_TRIGGER_TITLE =
+  "Configure inference engine, ROI budget, and locally cached AI models";
+
+export function formatTriggerDownloadSummary(
+  activeDownload: ActiveModelDownload | null,
+  batchStep: DownloadBatchStep | null,
+  downloadingAll: boolean
+): TriggerDownloadSummary | null {
+  if (!activeDownload && !downloadingAll) return null;
+
+  const pct =
+    activeDownload && activeDownload.total > 0
+      ? Math.min(100, Math.round((activeDownload.loaded / activeDownload.total) * 100))
+      : null;
+
+  const isMultiBatch = batchStep !== null && batchStep.total > 1;
+  const modelName = activeDownload
+    ? MODEL_CATALOG[activeDownload.key]?.name ?? activeDownload.key
+    : "AI models";
+
+  const badgeText = isMultiBatch
+    ? pct !== null
+      ? `${batchStep.current}/${batchStep.total} · ${pct}%`
+      : `${batchStep.current}/${batchStep.total}`
+    : pct !== null
+    ? `Downloading ${pct}%`
+    : "Downloading…";
+
+  const statusDetail = isMultiBatch
+    ? pct !== null
+      ? `Downloading ${modelName} (${batchStep.current} of ${batchStep.total}, ${pct}%)`
+      : `Downloading ${modelName} (${batchStep.current} of ${batchStep.total})`
+    : pct !== null
+    ? `Downloading ${modelName} (${pct}%)`
+    : `Downloading ${modelName}`;
+
+  const label = `Engine & Models — ${statusDetail}`;
+  return {
+    badgeText,
+    pct,
+    ariaLabel: label,
+    title: label
+  };
+}
+
+export function formatClearAllPrompt(cachedCount: number, totalCachedBytes: number): string {
+  const noun = cachedCount === 1 ? "model" : "models";
+  if (totalCachedBytes > 0) {
+    return `Clear ${cachedCount} cached ${noun} (${formatCacheSize(totalCachedBytes)})?`;
+  }
+  return `Clear ${cachedCount} cached ${noun}?`;
+}
+
+export function resolvePopoverEscapeAction(
+  confirmingClear: ConfirmingClearTarget
+): "cancel-confirm" | "close-popover" {
+  return confirmingClear !== null ? "cancel-confirm" : "close-popover";
 }
 
 export type RuntimeEngine = "webgpu" | "wasm";
@@ -57,10 +134,14 @@ export function ModelCachePopover({
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [clearingKey, setClearingKey] = useState<ModelKey | "all" | null>(null);
+  const [confirmingClear, setConfirmingClear] = useState<ConfirmingClearTarget>(null);
   const [activeDownload, setActiveDownload] = useState<ActiveModelDownload | null>(null);
+  const [downloadBatch, setDownloadBatch] = useState<DownloadBatchStep | null>(null);
   const [downloadingAll, setDownloadingAll] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [inspection, setInspection] = useState<ModelCacheInspection | null>(null);
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
+  const [mobilePopoverStyle, setMobilePopoverStyle] = useState<CSSProperties | undefined>(undefined);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const cancelAllRef = useRef(false);
@@ -76,20 +157,42 @@ export function ModelCachePopover({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setConfirmingClear(null);
+      return;
+    }
     void refresh();
   }, [open, refreshToken, refresh]);
+
+  useEffect(() => {
+    if (!open || !confirmingClear || !inspection) return;
+    if (confirmingClear === "all") {
+      if (!inspection.entries.some(e => e.cached)) {
+        setConfirmingClear(null);
+      }
+      return;
+    }
+    const target = inspection.entries.find(e => e.key === confirmingClear);
+    if (!target || !target.cached) {
+      setConfirmingClear(null);
+    }
+  }, [open, confirmingClear, inspection]);
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+        setConfirmingClear(null);
         setOpen(false);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
+        if (resolvePopoverEscapeAction(confirmingClear) === "cancel-confirm") {
+          setConfirmingClear(null);
+          return;
+        }
         setOpen(false);
         triggerRef.current?.focus();
       }
@@ -100,9 +203,38 @@ export function ModelCachePopover({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
+  }, [open, confirmingClear]);
+
+  useLayoutEffect(() => {
+    if (!open || typeof window === "undefined") {
+      setMobilePopoverStyle(undefined);
+      return;
+    }
+
+    const updateMobilePosition = () => {
+      if (window.innerWidth > 760 || !triggerRef.current) {
+        setMobilePopoverStyle(undefined);
+        return;
+      }
+      const rect = triggerRef.current.getBoundingClientRect();
+      const viewportHeight = window.innerHeight;
+      const maxTop = Math.max(12, viewportHeight - 200);
+      const top = Math.max(12, Math.min(Math.round(rect.bottom + 8), maxTop));
+      const maxHeight = Math.max(160, Math.round(viewportHeight - top - 12));
+      setMobilePopoverStyle({ top: `${top}px`, maxHeight: `${maxHeight}px` });
+    };
+
+    updateMobilePosition();
+    window.addEventListener("resize", updateMobilePosition);
+    window.addEventListener("scroll", updateMobilePosition, { passive: true });
+    return () => {
+      window.removeEventListener("resize", updateMobilePosition);
+      window.removeEventListener("scroll", updateMobilePosition);
+    };
   }, [open]);
 
   const handleClearOne = async (key: ModelKey) => {
+    setConfirmingClear(null);
     setDownloadError(null);
     setClearingKey(key);
     try {
@@ -114,6 +246,7 @@ export function ModelCachePopover({
   };
 
   const handleClearAll = async () => {
+    setConfirmingClear(null);
     setDownloadError(null);
     setClearingKey("all");
     try {
@@ -137,7 +270,9 @@ export function ModelCachePopover({
   }, []);
 
   const handleDownloadOne = async (key: ModelKey) => {
+    setConfirmingClear(null);
     setDownloadError(null);
+    setDownloadBatch(null);
     setActiveDownload({
       key,
       loaded: 0,
@@ -162,11 +297,14 @@ export function ModelCachePopover({
     if (uncached.length === 0) return;
 
     cancelAllRef.current = false;
+    setConfirmingClear(null);
     setDownloadError(null);
     setDownloadingAll(true);
     try {
-      for (const entry of uncached) {
+      for (let idx = 0; idx < uncached.length; idx++) {
+        const entry = uncached[idx];
         if (cancelAllRef.current) break;
+        setDownloadBatch({ current: idx + 1, total: uncached.length });
         setActiveDownload({
           key: entry.key,
           loaded: 0,
@@ -183,6 +321,7 @@ export function ModelCachePopover({
     } finally {
       cancelAllRef.current = false;
       setActiveDownload(null);
+      setDownloadBatch(null);
       setDownloadingAll(false);
       await refresh();
     }
@@ -196,20 +335,25 @@ export function ModelCachePopover({
   const totalCount = inspection?.entries.length ?? 0;
   const cachedCount = inspection ? inspection.entries.filter(e => e.cached).length : 0;
   const uncachedCount = totalCount - cachedCount;
+  const remainingDownloadBytes = getRemainingDownloadBytes(inspection?.entries ?? []);
   const isDownloading = activeDownload !== null || downloadingAll;
   const isActionLocked = busy || clearingKey !== null || isDownloading;
+  const triggerDownload = formatTriggerDownloadSummary(activeDownload, downloadBatch, downloadingAll);
 
   return (
     <div className="models-popover-wrap" ref={wrapRef}>
       <button
         ref={triggerRef}
         type="button"
-        className={`subtle small-btn models-trigger-btn ${open ? "active" : ""}`}
+        className={`subtle small-btn models-trigger-btn ${open ? "active" : ""} ${
+          triggerDownload ? "downloading" : ""
+        }`}
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-controls="models-cache-popover"
+        aria-label={triggerDownload ? triggerDownload.ariaLabel : undefined}
         onClick={() => setOpen(v => !v)}
-        title="Configure inference engine, ROI budget, and locally cached AI models"
+        title={triggerDownload ? triggerDownload.title : DEFAULT_TRIGGER_TITLE}
       >
         <svg
           width="14"
@@ -225,6 +369,21 @@ export function ModelCachePopover({
           <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
         </svg>
         <span className="models-trigger-label">Engine &amp; Models</span>
+        {triggerDownload && (
+          <>
+            <span className="models-trigger-badge" aria-hidden="true">
+              {triggerDownload.badgeText}
+            </span>
+            <span className="models-trigger-progress" aria-hidden="true">
+              <span
+                className={`models-trigger-progress-fill ${
+                  triggerDownload.pct === null ? "indeterminate" : ""
+                }`}
+                style={triggerDownload.pct !== null ? { width: `${triggerDownload.pct}%` } : undefined}
+              />
+            </span>
+          </>
+        )}
       </button>
 
       {open && (
@@ -233,6 +392,7 @@ export function ModelCachePopover({
           className="models-popover"
           role="dialog"
           aria-label="Engine and AI models"
+          style={mobilePopoverStyle}
         >
           <div className="models-popover-head">
             <div>
@@ -251,6 +411,7 @@ export function ModelCachePopover({
               type="button"
               className="models-popover-close"
               onClick={() => {
+                setConfirmingClear(null);
                 setOpen(false);
                 triggerRef.current?.focus();
               }}
@@ -262,23 +423,23 @@ export function ModelCachePopover({
           </div>
 
           <div className="models-runtime-section">
-            <div className="models-section-label">Runtime settings</div>
+            <div className="models-section-label">{RUNTIME_COPY.sectionTitle}</div>
             <div className="models-runtime-grid">
               <label className="models-runtime-field">
-                <span>Engine</span>
+                <span>{RUNTIME_COPY.engineLabel}</span>
                 <select
                   value={engine}
                   onChange={e => onEngineChange(e.target.value as RuntimeEngine)}
                   disabled={busy}
                 >
                   <option value="webgpu" disabled={!webGpuSupported}>
-                    {webGpuSupported ? "WebGPU (GPU)" : "WebGPU (Unavailable)"}
+                    {webGpuSupported ? RUNTIME_COPY.engineGpu : RUNTIME_COPY.engineGpuUnavailable}
                   </option>
-                  <option value="wasm">WASM (CPU)</option>
+                  <option value="wasm">{RUNTIME_COPY.engineCpu}</option>
                 </select>
               </label>
-              <label className="models-runtime-field" title="Caps per-ROI inference dimensions">
-                <span>ROI budget</span>
+              <label className="models-runtime-field" title={RUNTIME_COPY.maxSizeTitle}>
+                <span>{RUNTIME_COPY.maxSizeLabel}</span>
                 <select
                   value={procRes}
                   onChange={e => onProcResChange(e.target.value as RuntimeProcRes)}
@@ -313,6 +474,7 @@ export function ModelCachePopover({
           <div className="models-popover-list">
             {(inspection?.entries ?? []).map(entry => {
               const isRowDownloading = activeDownload?.key === entry.key;
+              const isRowConfirming = confirmingClear === entry.key;
               const sizeText = entry.cached
                 ? entry.sizeBytes !== null
                   ? formatCacheSize(entry.sizeBytes)
@@ -337,7 +499,13 @@ export function ModelCachePopover({
                 >
                   <div className="models-row-top">
                     <div className="models-row-meta">
-                      <span className="models-row-name">{entry.name}</span>
+                      <span className="models-row-name">{entry.displayName}</span>
+                      <span className="models-row-summary" title={entry.taskSummary}>
+                        {entry.taskSummary}
+                      </span>
+                      {showTechnicalDetails && (
+                        <span className="models-row-tech">{entry.technicalName}</span>
+                      )}
                       <span className="models-row-info">
                         <span
                           className={`models-status-pill ${
@@ -365,14 +533,37 @@ export function ModelCachePopover({
                           Cancel
                         </button>
                       ) : entry.cached ? (
-                        <button
-                          type="button"
-                          className="subtle small-btn models-clear-btn"
-                          onClick={() => void handleClearOne(entry.key)}
-                          disabled={isActionLocked}
-                        >
-                          {clearingKey === entry.key ? "Clearing…" : "Clear"}
-                        </button>
+                        isRowConfirming ? (
+                          <>
+                            <button
+                              type="button"
+                              className="subtle small-btn models-confirm-clear-btn"
+                              onClick={() => void handleClearOne(entry.key)}
+                              disabled={isActionLocked}
+                              aria-label={`Confirm clear ${entry.name} (${sizeText})`}
+                              title={`Free ${sizeText} from local cache`}
+                            >
+                              Confirm clear
+                            </button>
+                            <button
+                              type="button"
+                              className="subtle small-btn models-confirm-cancel-btn"
+                              onClick={() => setConfirmingClear(null)}
+                              disabled={isActionLocked}
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="subtle small-btn models-clear-btn"
+                            onClick={() => setConfirmingClear(entry.key)}
+                            disabled={isActionLocked}
+                          >
+                            {clearingKey === entry.key ? "Clearing…" : "Clear"}
+                          </button>
+                        )
                       ) : (
                         <button
                           type="button"
@@ -390,7 +581,7 @@ export function ModelCachePopover({
                       <div
                         className="models-row-progress-track"
                         role="progressbar"
-                        aria-label={`Downloading ${entry.name}`}
+                        aria-label={`Downloading ${entry.displayName}`}
                         aria-valuemin={0}
                         aria-valuemax={100}
                         aria-valuenow={pct ?? undefined}
@@ -408,26 +599,95 @@ export function ModelCachePopover({
             })}
           </div>
 
-          <div className="models-popover-foot">
-            <span className="models-cache-name">{MODEL_CACHE_NAME}</span>
-            <div className="models-popover-foot-actions">
-              <button
-                type="button"
-                className="subtle small-btn models-download-all-btn"
-                onClick={() => void handleDownloadAll()}
-                disabled={!inspection?.supported || uncachedCount === 0 || isActionLocked}
+          <div className="models-tech-section">
+            <button
+              type="button"
+              className="models-tech-toggle"
+              aria-expanded={showTechnicalDetails}
+              onClick={() => setShowTechnicalDetails(v => !v)}
+            >
+              <svg
+                className={`models-tech-chevron ${showTechnicalDetails ? "open" : ""}`}
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
               >
-                {downloadingAll ? "Downloading…" : "Download all"}
-              </button>
-              <button
-                type="button"
-                className="subtle small-btn models-clear-all-btn"
-                onClick={() => void handleClearAll()}
-                disabled={cachedCount === 0 || isActionLocked}
-              >
-                {clearingKey === "all" ? "Clearing…" : "Clear all"}
-              </button>
-            </div>
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+              <span>{RUNTIME_COPY.technicalDetailsToggle}</span>
+            </button>
+            {showTechnicalDetails && (
+              <div className="models-tech-panel">
+                <div className="models-tech-row">
+                  <span>{RUNTIME_COPY.cacheKeyLabel}</span>
+                  <code>{MODEL_CACHE_NAME}</code>
+                </div>
+                <div className="models-tech-row">
+                  <span>Engine key</span>
+                  <code>{engine} · {procRes}px</code>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className={`models-popover-foot ${confirmingClear === "all" ? "confirming" : ""}`}>
+            {confirmingClear === "all" ? (
+              <>
+                <span className="models-confirm-prompt">
+                  {formatClearAllPrompt(cachedCount, inspection?.totalCachedBytes ?? 0)}
+                </span>
+                <div className="models-popover-foot-actions">
+                  <button
+                    type="button"
+                    className="subtle small-btn models-confirm-clear-btn"
+                    onClick={() => void handleClearAll()}
+                    disabled={cachedCount === 0 || isActionLocked}
+                  >
+                    Confirm clear
+                  </button>
+                  <button
+                    type="button"
+                    className="subtle small-btn models-confirm-cancel-btn"
+                    onClick={() => setConfirmingClear(null)}
+                    disabled={isActionLocked}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <span className="models-cache-name">{RUNTIME_COPY.storageFooter}</span>
+                <div className="models-popover-foot-actions">
+                  <button
+                    type="button"
+                    className="subtle small-btn models-download-all-btn"
+                    onClick={() => void handleDownloadAll()}
+                    disabled={!inspection?.supported || uncachedCount === 0 || isActionLocked}
+                  >
+                    {downloadingAll
+                      ? "Downloading…"
+                      : uncachedCount > 0 && remainingDownloadBytes > 0
+                      ? `Download all (${formatApproxCacheSize(remainingDownloadBytes)})`
+                      : "Download all"}
+                  </button>
+                  <button
+                    type="button"
+                    className="subtle small-btn models-clear-all-btn"
+                    onClick={() => setConfirmingClear("all")}
+                    disabled={cachedCount === 0 || isActionLocked}
+                  >
+                    {clearingKey === "all" ? "Clearing…" : "Clear all"}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
