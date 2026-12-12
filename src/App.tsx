@@ -14218,6 +14218,10 @@ export default function App() {
       {showExport && exportSource && (
         <ExportModal
           sourceCanvas={exportSource}
+          originalBlob={docRef.current?.original.blob ?? null}
+          initialCompareActive={showResult}
+          initialCompareLayout={compareLayout}
+          initialSplitPct={split}
           defaultName={fileName}
           sourceHasTransparency={exportSourceHasTransparency}
           metadata={sourceMetadata}

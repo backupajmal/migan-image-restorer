@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getClipboardErrorMessage, writeCanvasToClipboard } from "../utils/clipboard";
+import {
+  MAX_SPLIT_PCT,
+  MIN_SPLIT_PCT,
+  clampSplitPercent,
+  composeComparisonCanvas,
+  decodeBlobToCanvas,
+  releaseCanvas,
+  type ComparisonLayout
+} from "../utils/comparisonExport";
 import { type ResizeMode } from "../utils/imageOps";
 import { createExportCache, type ExportCache } from "../utils/exportCache";
 import {
@@ -43,8 +52,14 @@ export type { ExportFormat };
 
 type ExportMode = "single" | "pack";
 
+export type ExportOutputMode = "result" | "compare";
+
 interface ExportModalProps {
   sourceCanvas: HTMLCanvasElement;
+  originalBlob?: Blob | null;
+  initialCompareActive?: boolean;
+  initialCompareLayout?: "slider" | "side";
+  initialSplitPct?: number;
   defaultName: string;
   sourceHasTransparency?: boolean;
   metadata?: ExtractedMetadata | null;
@@ -74,6 +89,10 @@ function sameIdSet(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean 
 
 export function ExportModal({
   sourceCanvas,
+  originalBlob = null,
+  initialCompareActive = false,
+  initialCompareLayout = "slider",
+  initialSplitPct = 50,
   defaultName,
   sourceHasTransparency = true,
   metadata = null,
@@ -83,6 +102,21 @@ export function ExportModal({
   onSaveProjectArchive
 }: ExportModalProps) {
   const [exportMode, setExportMode] = useState<ExportMode>("single");
+  const canCompare = Boolean(originalBlob);
+  const [outputMode, setOutputMode] = useState<ExportOutputMode>("result");
+  const [comparisonLayout, setComparisonLayout] = useState<ComparisonLayout>(() =>
+    initialCompareActive
+      ? initialCompareLayout === "side"
+        ? "side-by-side"
+        : "split"
+      : "side-by-side"
+  );
+  const [splitPct, setSplitPct] = useState<number>(() => clampSplitPercent(initialSplitPct));
+  const [showLabels, setShowLabels] = useState<boolean>(true);
+  const [originalCanvas, setOriginalCanvas] = useState<HTMLCanvasElement | null>(null);
+  const [decodingOriginal, setDecodingOriginal] = useState(false);
+  const [compareDecodeError, setCompareDecodeError] = useState(false);
+  const [comparisonCanvas, setComparisonCanvas] = useState<HTMLCanvasElement | null>(null);
   const [format, setFormat] = useState<ExportFormat>("image/png");
   const [selectedPreset, setSelectedPreset] = useState<PresetSelection>("0");
   const [width, setWidth] = useState(sourceCanvas.width);
@@ -128,8 +162,17 @@ export function ExportModal({
   const packAbortControllerRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
   const lastEditedAxisRef = useRef<"width" | "height" | null>(null);
+  const decodedOriginalRef = useRef<{ blob: Blob; canvas: HTMLCanvasElement } | null>(null);
+  const comparisonCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const aspect = useMemo(() => sourceCanvas.width / Math.max(1, sourceCanvas.height), [sourceCanvas]);
+  const isCompareMode = canCompare && outputMode === "compare";
+  const activeSourceCanvas = isCompareMode && comparisonCanvas ? comparisonCanvas : sourceCanvas;
+  const comparePending = isCompareMode && !comparisonCanvas;
+
+  const aspect = useMemo(
+    () => activeSourceCanvas.width / Math.max(1, activeSourceCanvas.height),
+    [activeSourceCanvas]
+  );
   const targetSizeSupported = isTargetSizeSupported(format);
   const transparencySupported = isTransparencySupported(format);
   const effectiveBg =
@@ -178,6 +221,10 @@ export function ExportModal({
   const settingsKey = useMemo(
     () =>
       JSON.stringify([
+        isCompareMode ? "compare" : "result",
+        isCompareMode ? comparisonLayout : "",
+        isCompareMode ? splitPct : 0,
+        isCompareMode ? showLabels : false,
         previewWidth,
         previewHeight,
         resizeMode,
@@ -187,7 +234,20 @@ export function ExportModal({
         parsedTargetKb,
         metadataPolicy
       ]),
-    [previewWidth, previewHeight, resizeMode, effectiveBg, format, quality, parsedTargetKb, metadataPolicy]
+    [
+      isCompareMode,
+      comparisonLayout,
+      splitPct,
+      showLabels,
+      previewWidth,
+      previewHeight,
+      resizeMode,
+      effectiveBg,
+      format,
+      quality,
+      parsedTargetKb,
+      metadataPolicy
+    ]
   );
 
   const handleClose = useCallback(() => {
@@ -205,16 +265,107 @@ export function ExportModal({
         URL.revokeObjectURL(previewUrlRef.current);
         previewUrlRef.current = null;
       }
+      exportCacheRef.current?.clear();
+      if (comparisonCanvasRef.current) {
+        releaseCanvas(comparisonCanvasRef.current);
+        comparisonCanvasRef.current = null;
+      }
+      if (decodedOriginalRef.current) {
+        releaseCanvas(decodedOriginalRef.current.canvas);
+        decodedOriginalRef.current = null;
+      }
     };
   }, []);
 
-  function applyPreparedResult(key: string, result: PrepareExportResult) {
+  // Lazily decode originalBlob only when comparison mode is activated.
+  useEffect(() => {
+    if (!isCompareMode || !originalBlob) {
+      setDecodingOriginal(false);
+      setCompareDecodeError(false);
+      return;
+    }
+    if (decodedOriginalRef.current && decodedOriginalRef.current.blob === originalBlob) {
+      setOriginalCanvas(decodedOriginalRef.current.canvas);
+      setDecodingOriginal(false);
+      setCompareDecodeError(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setDecodingOriginal(true);
+    setCompareDecodeError(false);
+
+    decodeBlobToCanvas(originalBlob, controller.signal)
+      .then(canvas => {
+        if (controller.signal.aborted || !isMountedRef.current) {
+          releaseCanvas(canvas);
+          return;
+        }
+        if (decodedOriginalRef.current) {
+          releaseCanvas(decodedOriginalRef.current.canvas);
+        }
+        decodedOriginalRef.current = { blob: originalBlob, canvas };
+        setOriginalCanvas(canvas);
+        setDecodingOriginal(false);
+      })
+      .catch(err => {
+        if (controller.signal.aborted || isAbortError(err) || !isMountedRef.current) return;
+        setDecodingOriginal(false);
+        setCompareDecodeError(true);
+        setNoteTone("error");
+        setNote("Could not decode original image for comparison.");
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [isCompareMode, originalBlob]);
+
+  // Composite comparison canvas whenever comparison settings change.
+  useEffect(() => {
+    if (!isCompareMode || !originalCanvas) {
+      if (comparisonCanvasRef.current) {
+        exportCacheRef.current?.clear();
+        releaseCanvas(comparisonCanvasRef.current);
+        comparisonCanvasRef.current = null;
+      }
+      setComparisonCanvas(null);
+      return;
+    }
+
+    const nextCanvas = composeComparisonCanvas(originalCanvas, sourceCanvas, {
+      layout: comparisonLayout,
+      splitPct,
+      showLabels,
+      bgColor: effectiveBg
+    });
+
+    const prevCanvas = comparisonCanvasRef.current;
+    comparisonCanvasRef.current = nextCanvas;
+    exportCacheRef.current?.clear();
+    if (prevCanvas) {
+      releaseCanvas(prevCanvas);
+    }
+    setComparisonCanvas(nextCanvas);
+  }, [isCompareMode, originalCanvas, sourceCanvas, comparisonLayout, splitPct, showLabels, effectiveBg]);
+
+  // Keep "Current working size" preset synchronized when switching between Result only and Before / After layouts.
+  useEffect(() => {
+    if (selectedPreset === "0" && !comparePending) {
+      setWidth(activeSourceCanvas.width);
+      setHeight(activeSourceCanvas.height);
+      setWidthDraft(String(activeSourceCanvas.width));
+      setHeightDraft(String(activeSourceCanvas.height));
+    }
+  }, [activeSourceCanvas, selectedPreset, comparePending]);
+
+  function applyPreparedResult(key: string, canvasRef: HTMLCanvasElement, result: PrepareExportResult) {
     const nextUrl = URL.createObjectURL(result.blob);
     if (previewUrlRef.current) {
       URL.revokeObjectURL(previewUrlRef.current);
     }
     previewUrlRef.current = nextUrl;
-    cachedExportRef.current = { key, sourceCanvas, result };
+    cachedExportRef.current = { key, sourceCanvas: canvasRef, result };
     setPreviewUrl(nextUrl);
     setPreviewResult(result);
     setEstimate(formatBytes(result.blob.size));
@@ -248,6 +399,15 @@ export function ExportModal({
   }, []);
 
   useEffect(() => {
+    if (comparePending) {
+      setPreviewUpdating(!compareDecodeError);
+      if (compareDecodeError) {
+        setPreviewError(true);
+        setEstimate("Unavailable");
+      }
+      return;
+    }
+
     const controller = new AbortController();
     setPreviewUpdating(true);
     const timer = setTimeout(async () => {
@@ -255,7 +415,7 @@ export function ExportModal({
       try {
         const result = await prepareExportBlob(
           {
-            sourceCanvas,
+            sourceCanvas: activeSourceCanvas,
             width: previewWidth,
             height: previewHeight,
             resizeMode,
@@ -270,7 +430,7 @@ export function ExportModal({
           { cache: exportCacheRef.current! }
         );
         if (controller.signal.aborted) return;
-        applyPreparedResult(settingsKey, result);
+        applyPreparedResult(settingsKey, activeSourceCanvas, result);
       } catch (error) {
         if (controller.signal.aborted || isAbortError(error)) return;
         cachedExportRef.current = null;
@@ -286,7 +446,9 @@ export function ExportModal({
       clearTimeout(timer);
     };
   }, [
-    sourceCanvas,
+    activeSourceCanvas,
+    comparePending,
+    compareDecodeError,
     previewWidth,
     previewHeight,
     resizeMode,
@@ -346,10 +508,10 @@ export function ExportModal({
     setSelectedPreset(String(idx));
     if (!p.w || !p.h) {
       setLockAspect(true);
-      setWidth(sourceCanvas.width);
-      setHeight(sourceCanvas.height);
-      setWidthDraft(String(sourceCanvas.width));
-      setHeightDraft(String(sourceCanvas.height));
+      setWidth(activeSourceCanvas.width);
+      setHeight(activeSourceCanvas.height);
+      setWidthDraft(String(activeSourceCanvas.width));
+      setHeightDraft(String(activeSourceCanvas.height));
     } else {
       setLockAspect(false);
       setWidth(p.w);
@@ -493,9 +655,13 @@ export function ExportModal({
       await handlePackExport();
       return;
     }
-
+    if (comparePending) return;
     const { width: exportWidth, height: exportHeight } = commitPendingDimensions();
     const exportKey = JSON.stringify([
+      isCompareMode ? "compare" : "result",
+      isCompareMode ? comparisonLayout : "",
+      isCompareMode ? splitPct : 0,
+      isCompareMode ? showLabels : false,
       exportWidth,
       exportHeight,
       resizeMode,
@@ -509,12 +675,12 @@ export function ExportModal({
     try {
       const cached = cachedExportRef.current;
       let result: PrepareExportResult;
-      if (cached && cached.key === exportKey && cached.sourceCanvas === sourceCanvas) {
+      if (cached && cached.key === exportKey && cached.sourceCanvas === activeSourceCanvas) {
         result = cached.result;
       } else {
         result = await prepareExportBlob(
           {
-            sourceCanvas,
+            sourceCanvas: activeSourceCanvas,
             width: exportWidth,
             height: exportHeight,
             resizeMode,
@@ -528,7 +694,7 @@ export function ExportModal({
           { cache: exportCacheRef.current! }
         );
         if (isMountedRef.current) {
-          applyPreparedResult(exportKey, result);
+          applyPreparedResult(exportKey, activeSourceCanvas, result);
         }
       }
 
@@ -552,6 +718,7 @@ export function ExportModal({
   }
 
   async function handleCopyPng() {
+    if (exportMode !== "pack" && comparePending) return;
     const { width: exportWidth, height: exportHeight } =
       exportMode === "pack"
         ? { width: previewWidth, height: previewHeight }
@@ -569,7 +736,7 @@ export function ExportModal({
           ? "#000000"
           : customBg;
       const outCanvas = exportCacheRef.current!.getPreparedCanvas({
-        sourceCanvas,
+        sourceCanvas: activeSourceCanvas,
         width: exportWidth,
         height: exportHeight,
         resizeMode,
@@ -649,7 +816,7 @@ export function ExportModal({
         <div className="modal-body">
           <div className="modal-preview">
             <div className="preview-stage">
-              {previewUrl ? (
+              {previewUrl && !decodingOriginal ? (
                 <img
                   src={previewUrl}
                   alt={`Live export preview (${outWidth} × ${outHeight} px)`}
@@ -657,13 +824,19 @@ export function ExportModal({
                 />
               ) : (
                 <div className="preview-empty">
-                  {previewError ? "Preview unavailable" : "Rendering preview…"}
+                  {previewError
+                    ? "Preview unavailable"
+                    : decodingOriginal
+                    ? "Decoding original…"
+                    : "Rendering preview…"}
                 </div>
               )}
             </div>
             <div className="preview-caption">
               {previewError
                 ? "Preview unavailable"
+                : decodingOriginal
+                ? "Decoding original image for comparison…"
                 : previewResult
                 ? `Live preview${previewVariantPrefix} · ${outWidth} × ${outHeight} px · ${formatLabel(format)}${captionQuality} · ${formatBytes(previewResult.blob.size)}${previewUpdating ? " · Updating…" : ""}`
                 : "Generating live preview…"}
@@ -697,6 +870,89 @@ export function ExportModal({
                 Multi-size pack
               </button>
             </div>
+
+            {exportMode === "single" && canCompare && (
+              <div className="export-compare-section">
+                <div className="export-mode-row">
+                  <div className="export-mode-group">
+                    <span className="export-mode-label">Output mode</span>
+                    <div className="seg-toggle export-mode-toggle" role="group" aria-label="Export output mode">
+                      <button
+                        type="button"
+                        className={outputMode === "result" ? "active" : ""}
+                        aria-pressed={outputMode === "result"}
+                        onClick={() => setOutputMode("result")}
+                      >
+                        Result only
+                      </button>
+                      <button
+                        type="button"
+                        className={outputMode === "compare" ? "active" : ""}
+                        aria-pressed={outputMode === "compare"}
+                        onClick={() => setOutputMode("compare")}
+                      >
+                        Before / After
+                      </button>
+                    </div>
+                  </div>
+                  {isCompareMode && (
+                    <label className="check-pill export-labels-toggle">
+                      <input
+                        type="checkbox"
+                        checked={showLabels}
+                        onChange={e => setShowLabels(e.target.checked)}
+                      />
+                      Show BEFORE / AFTER labels
+                    </label>
+                  )}
+                </div>
+
+                {isCompareMode && (
+                  <div className="export-layout-row">
+                    <span className="export-mode-label">Layout</span>
+                    <div className="export-layout-btns" role="group" aria-label="Comparison layout">
+                      <button
+                        type="button"
+                        className={`export-layout-btn${comparisonLayout === "side-by-side" ? " active" : ""}`}
+                        aria-pressed={comparisonLayout === "side-by-side"}
+                        onClick={() => setComparisonLayout("side-by-side")}
+                      >
+                        Side-by-side
+                      </button>
+                      <button
+                        type="button"
+                        className={`export-layout-btn${comparisonLayout === "stacked" ? " active" : ""}`}
+                        aria-pressed={comparisonLayout === "stacked"}
+                        onClick={() => setComparisonLayout("stacked")}
+                      >
+                        Stacked
+                      </button>
+                      <button
+                        type="button"
+                        className={`export-layout-btn${comparisonLayout === "split" ? " active" : ""}`}
+                        aria-pressed={comparisonLayout === "split"}
+                        onClick={() => setComparisonLayout("split")}
+                      >
+                        Split divider
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {isCompareMode && comparisonLayout === "split" && (
+                  <label className="field full">
+                    Divider position ({splitPct}%)
+                    <input
+                      type="range"
+                      min={MIN_SPLIT_PCT}
+                      max={MAX_SPLIT_PCT}
+                      value={splitPct}
+                      onChange={e => setSplitPct(clampSplitPercent(Number(e.target.value)))}
+                    />
+                  </label>
+                )}
+              </div>
+            )}
 
             {exportMode === "pack" ? (
               <div className="pack-controls">
@@ -1009,7 +1265,7 @@ export function ExportModal({
                 type="button"
                 className="primary"
                 onClick={handleExport}
-                disabled={exporting || copying || savingArchive || (exportMode === "pack" && packCount === 0)}
+                disabled={exporting || copying || savingArchive || (exportMode === "pack" && packCount === 0) || (exportMode === "single" && comparePending)}
               >
                 {primaryButtonLabel}
               </button>
