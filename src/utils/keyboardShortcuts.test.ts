@@ -413,6 +413,54 @@ describe("resolveUndoRedoAction", () => {
     ).toBe("none");
   });
 
+  it("routes undo and redo to Edit History in Restore when Clone or Heal is active", () => {
+    for (const tool of ["clone", "heal"] as const) {
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 0, commandCount: 0, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-edit");
+
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, commandIdx: 0, commandCount: 0, docStateIdx: 0, docStateCount: 2 }))
+      ).toBe("redo-edit");
+
+      // Also routes to Edit History even if mask history is non-empty, and does not fall back to mask undo
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 2, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-edit");
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 2, commandCount: 2, docStateIdx: 0, docStateCount: 1 }))
+      ).toBe("none");
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, commandIdx: 0, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("none");
+
+      // Ctrl+Alt+Z and Ctrl+Alt+Y remain working aliases
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, altKey: true, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-edit");
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, altKey: true, docStateIdx: 0, docStateCount: 2 }))
+      ).toBe("redo-edit");
+    }
+  });
+
+  it("preserves mask-first routing in Restore for all selection tools", () => {
+    for (const tool of ["object", "wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as const) {
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 1, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-mask");
+      expect(
+        resolveUndoRedoAction("redo", createRoutingContext({ workspace: "restore", tool, commandIdx: 1, commandCount: 2, docStateIdx: 0, docStateCount: 2 }))
+      ).toBe("redo-mask");
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, commandIdx: 0, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("none");
+      expect(
+        resolveUndoRedoAction("undo", createRoutingContext({ workspace: "restore", tool, altKey: true, commandIdx: 1, commandCount: 2, docStateIdx: 1, docStateCount: 2 }))
+      ).toBe("undo-edit");
+    }
+  });
+
   it("ignores cutout undo/redo when busy or when export/result overlays are open", () => {
     const activeCutout = {
       workspace: "cutout" as const,
@@ -449,5 +497,18 @@ describe("formatEditHistoryTooltip", () => {
     expect(formatEditHistoryTooltip("undo", "   ")).toBe("Undo edit (Ctrl+Z)");
     expect(formatEditHistoryTooltip("undo", null, "restore")).toBe("Undo edit (Ctrl+Alt+Z)");
     expect(formatEditHistoryTooltip("redo", undefined, "restore")).toBe("Redo edit (Ctrl+Alt+Y)");
+  });
+
+  it("reports Ctrl+Z and Ctrl+Y in Restore when Clone or Heal is active", () => {
+    for (const tool of ["clone", "heal"] as const) {
+      expect(formatEditHistoryTooltip("undo", "Clone Stamp", "restore", tool)).toBe("Undo edit: Clone Stamp (Ctrl+Z)");
+      expect(formatEditHistoryTooltip("redo", "Healing Brush", "restore", tool)).toBe("Redo edit: Healing Brush (Ctrl+Y)");
+      expect(formatEditHistoryTooltip("undo", null, "restore", tool)).toBe("Undo edit (Ctrl+Z)");
+      expect(formatEditHistoryTooltip("redo", undefined, "restore", tool)).toBe("Redo edit (Ctrl+Y)");
+    }
+    for (const tool of ["object", "wand", "brush", "eraser", "box", "lasso", "colorRange", "hand"] as const) {
+      expect(formatEditHistoryTooltip("undo", "Rotate 90°", "restore", tool)).toBe("Undo edit: Rotate 90° (Ctrl+Alt+Z)");
+      expect(formatEditHistoryTooltip("redo", "Rotate 90°", "restore", tool)).toBe("Redo edit: Rotate 90° (Ctrl+Alt+Y)");
+    }
   });
 });
